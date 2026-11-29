@@ -528,10 +528,7 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
 
   let runtime = normalizeRuntime(bot.runtime);
   let botFiles = normalizeBotFiles(bot.bot_files);
-  if (Object.keys(botFiles).length === 0 && customCode.trim()) {
-    runtime = 'nodejs';
-    botFiles = { 'bot.js': customCode };
-  }
+  if (Object.keys(botFiles).length === 0 && customCode.trim()) { const isPython = runtime === 'python' || /^(#|import\s+|from\s+\S+\s+import|def\s+|async\s+def\s+)/m.test(customCode.trim()); runtime = isPython ? 'python' : 'nodejs'; botFiles = isPython ? { 'bot.py': customCode } : { 'bot.js': customCode }; }
   const hasWorkspace = Object.keys(botFiles).length > 0;
   const entryFile = workspaceEntryFor(runtime);
   if (hasWorkspace && !Object.prototype.hasOwnProperty.call(botFiles, entryFile)) {
