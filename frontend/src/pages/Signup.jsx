@@ -95,12 +95,24 @@ const Signup = () => {
       if (!isSupabaseConfigured || !supabase) {
         throw new Error('Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
       }
+      const targetEmail = email.trim().toLowerCase();
       const { error: signUpError } = await supabase.auth.signUp({
-        email: email.trim().toLowerCase(),
+        email: targetEmail,
         password,
         options: { emailRedirectTo: undefined },
       });
-      if (signUpError) throw signUpError;
+      if (signUpError) {
+        const msg = (signUpError.message || '').toLowerCase();
+        if (msg.includes('already registered') || msg.includes('already exists') || msg.includes('user already registered')) {
+          const { error: resendError } = await supabase.auth.resend({
+            type: 'signup',
+            email: targetEmail,
+          });
+          if (resendError) throw resendError;
+        } else {
+          throw signUpError;
+        }
+      }
       setResendCooldown(60);
       setStep(3);
     } catch (err) {
