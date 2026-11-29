@@ -62,7 +62,7 @@ const ensureRepo = async () => {
   fs.mkdirSync(REPO_ROOT, { recursive: true });
 
   if (!REPO_URL) {
-    fs.mkdirSync(REPO_DIR, { recursive: true });
+    fs.mkdir_sync(REPO_DIR, { recursive: true });
     return;
   }
 
@@ -80,7 +80,17 @@ const ensureRepo = async () => {
     await run('git', ['clone', '--depth', '1', REPO_URL, REPO_DIR]);
   }
 
-  if (fs.existsSync(path.join(REPO_DIR, 'package.json'))) {
+  const hasPythonEntry =
+    (fs.existsSync(path.join(REPO_DIR, 'bot.py')) || fs.existsSync(path.join(REPO_DIR, 'main.py'))) &&
+    !fs.existsSync(path.join(REPO_DIR, 'bot.js')) &&
+    !fs.existsSync(path.join(REPO_DIR, 'index.js'));
+
+  if (hasPythonEntry) {
+    if (fs.existsSync(path.join(REPO_DIR, 'requirements.txt'))) {
+      log('requirements.txt found; installing Python dependencies.');
+      await run('pip3', ['install', '--break-system-packages', '--no-cache-dir', '-r', 'requirements.txt'], REPO_DIR);
+    }
+  } else if (fs.existsSync(path.join(REPO_DIR, 'package.json'))) {
     log('package.json found; installing production dependencies.');
     await run('npm', ['install', '--production'], REPO_DIR);
   }
@@ -170,6 +180,19 @@ const applyCustomCode = () => {
 };
 
 const resolveEntry = () => {
+  if (
+    (fs.existsSync(path.join(REPO_DIR, 'bot.py')) || fs.existsSync(path.join(REPO_DIR, 'main.py'))) &&
+    !fs.existsSync(path.join(REPO_DIR, 'bot.js')) &&
+    !fs.existsSync(path.join(REPO_DIR, 'index.js'))
+  ) {
+    if (fs.existsSync(path.join(REPO_DIR, 'bot.py'))) {
+      return { command: 'python3', args: ['bot.py'] };
+    }
+    if (fs.existsSync(path.join(REPO_DIR, 'main.py'))) {
+      return { command: 'python3', args: ['main.py'] };
+    }
+  }
+
   const packagePath = path.join(REPO_DIR, 'package.json');
 
   if (fs.existsSync(packagePath)) {
@@ -189,7 +212,7 @@ const resolveEntry = () => {
     }
   }
 
-  throw new Error('No npm start script, index.js, or bot.js found in the repository.');
+  throw new Error('No python entry (bot.py/main.py), npm start script, index.js, or bot.js found in the repository.');
 };
 
 const buildEnv = () => {

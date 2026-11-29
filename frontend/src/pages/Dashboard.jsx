@@ -656,19 +656,31 @@ bot.infinity_polling()`,
     setCodeFiles({});
     try {
       const res = await api.get(`/bots/${bot.id}/config`);
-      const files = res.data.files || res.data.bot_files || {};
-      const runtime = res.data.runtime || 'nodejs';
+      const rawFiles = res.data?.files || res.data?.bot_files || {};
+      const files = (rawFiles && typeof rawFiles === 'object') ? { ...rawFiles } : {};
+      const runtime = res.data?.runtime || bot.runtime || 'nodejs';
       const entry = runtime === 'python' ? 'bot.py' : 'bot.js';
       
-      if (!files[entry] && res.data.code) files[entry] = res.data.code;
-      if (!files[entry]) files[entry] = '';
+      if (!files[entry] && (res.data?.code || bot.custom_code)) {
+        files[entry] = res.data?.code || bot.custom_code || '';
+      }
+      if (!files[entry]) {
+        files[entry] = '';
+      }
       
       setCodeFiles(files);
       setCodeRuntime(runtime);
       setActiveFile(entry);
     } catch (err) {
-      showToast(errorMessage(err, 'Failed to load bot code.'));
-      setCodeBot(null);
+      const fallbackFiles = (bot.bot_files && typeof bot.bot_files === 'object') ? { ...bot.bot_files } : {};
+      const fallbackRuntime = bot.runtime || 'nodejs';
+      const fallbackEntry = fallbackRuntime === 'python' ? 'bot.py' : 'bot.js';
+      if (!fallbackFiles[fallbackEntry]) {
+        fallbackFiles[fallbackEntry] = bot.custom_code || '';
+      }
+      setCodeFiles(fallbackFiles);
+      setCodeRuntime(fallbackRuntime);
+      setActiveFile(fallbackEntry);
     } finally {
       setCodeLoading(false);
     }
@@ -948,7 +960,7 @@ bot.infinity_polling()`,
               <div className="flex flex-wrap gap-2">
                 {!bot.github_repo_url && (
                   <button onClick={() => openCodeEditor(bot)} className="flex-1 min-w-[84px] py-2 rounded-lg border border-zinc-800 bg-zinc-900/60 text-[11px] font-bold text-zinc-300 hover:border-cyan-500/40 hover:text-cyan-400 transition-all flex items-center justify-center gap-1.5">
-                    <Code2 size={13} /> bot.js
+                    <Code2 size={13} /> Edit Code
                   </button>
                 )}
                 <button onClick={() => openEnvVault(bot)} className="flex-1 min-w-[84px] py-2 rounded-lg border border-zinc-800 bg-zinc-900/60 text-[11px] font-bold text-zinc-300 hover:border-amber-500/40 hover:text-amber-400 transition-all flex items-center justify-center gap-1.5">
@@ -1133,7 +1145,7 @@ bot.infinity_polling()`,
         )}
       </AnimatePresence>
 
-      {/* bot.js editor modal */}
+      {/* Edit Code editor modal */}
       <AnimatePresence>
         {codeBot && (
           <div className={`${modalShell} z-[110]`}>
@@ -1142,18 +1154,43 @@ bot.infinity_polling()`,
               <div className="flex items-start justify-between gap-4 mb-4">
                 <div className="min-w-0">
                   <p className="text-[10px] font-bold uppercase tracking-widest text-cyan-400 flex items-center gap-1.5"><Code2 size={12} /> In-browser editor</p>
-                  <h2 className="text-lg sm:text-xl font-bold mt-1 truncate">{codeBot.name} · {codeFile}</h2>
+                  <h2 className="text-lg sm:text-xl font-bold mt-1 truncate">{codeBot.name} · {activeFile}</h2>
                 </div>
-                <button onClick={() => setCodeBot(null)} className="text-zinc-500 hover:text-white"><X size={18} /></button>
+                <div className="flex items-center gap-2">
+                  <button 
+                    type="button"
+                    onClick={() => {
+                      const newRuntime = codeRuntime === 'python' ? 'nodejs' : 'python';
+                      setCodeRuntime(newRuntime);
+                      const newEntry = newRuntime === 'python' ? 'bot.py' : 'bot.js';
+                      if (!codeFiles[newEntry]) {
+                        setCodeFiles({ ...codeFiles, [newEntry]: starterTemplates[newRuntime][newEntry] || '' });
+                      }
+                      setActiveFile(newEntry);
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-bold text-cyan-400 hover:border-cyan-500/40 transition-colors"
+                  >
+                    Runtime: {codeRuntime === 'python' ? 'Python' : 'Node.js'}
+                  </button>
+                  <button onClick={() => setCodeBot(null)} className="text-zinc-500 hover:text-white"><X size={18} /></button>
+                </div>
               </div>
               {codeLoading ? (
                 <div className="flex items-center justify-center py-16 text-sm text-zinc-500"><Loader2 className="animate-spin mr-2" size={18} /> Loading code...</div>
               ) : (
-                <textarea value={codeValue} onChange={(e) => setCodeValue(e.target.value)} spellCheck={false} className="w-full h-[45vh] sm:h-[50vh] bg-obsidian border border-zinc-800 rounded-2xl p-4 text-xs font-mono text-zinc-200 outline-none focus:border-cyan-500 resize-none custom-scrollbar" />
+                <textarea 
+                  value={codeFiles && typeof codeFiles === 'object' && codeFiles[activeFile] !== undefined ? codeFiles[activeFile] : ''} 
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCodeFiles({ ...(codeFiles || {}), [activeFile]: val });
+                  }} 
+                  spellCheck={false} 
+                  className="w-full h-[45vh] sm:h-[50vh] bg-obsidian border border-zinc-800 rounded-2xl p-4 text-xs font-mono text-zinc-200 outline-none focus:border-cyan-500 resize-none custom-scrollbar" 
+                />
               )}
               <div className="flex flex-col sm:flex-row gap-3 mt-4">
                 <button onClick={() => setCodeBot(null)} className="sm:w-32 py-3 rounded-xl border border-zinc-800 text-sm font-bold text-zinc-300 hover:border-zinc-700 transition-colors">Close</button>
-                <button onClick={saveCode} disabled={codeSaving || codeLoading} className="flex-1 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-obsidian text-sm font-bold transition-colors flex items-center justify-center gap-2 disabled:opacity-60">{codeSaving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />} Save bot.js</button>
+                <button onClick={saveCode} disabled={codeSaving || codeLoading} className="flex-1 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-obsidian text-sm font-bold transition-colors flex items-center justify-center gap-2 disabled:opacity-60">{codeSaving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />} Save Code</button>
               </div>
             </motion.div>
           </div>
