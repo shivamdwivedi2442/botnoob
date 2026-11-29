@@ -486,7 +486,7 @@ const Dashboard = () => {
   const exportMyData = async () => {
     setPrivacyBusy('export');
     try {
-      const res = await api.get('/user/export-data', { responseType: 'blob' });
+      const res = await api.get('/api/auth/user/export-data', { responseType: 'blob', withCredentials: true });
       const url = URL.createObjectURL(new Blob([res.data], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url;
@@ -497,7 +497,20 @@ const Dashboard = () => {
       URL.revokeObjectURL(url);
       showToast('Your data export has been downloaded.', 'success');
     } catch (err) {
-      showToast(errorMessage(err, 'Failed to export your data.'));
+      try {
+        const res2 = await api.get('/user/export-data', { responseType: 'blob', withCredentials: true });
+        const url2 = URL.createObjectURL(new Blob([res2.data], { type: 'application/json' }));
+        const link2 = document.createElement('a');
+        link2.href = url2;
+        link2.download = `botnoob-data-export-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(link2);
+        link2.click();
+        link2.remove();
+        URL.revokeObjectURL(url2);
+        showToast('Your data export has been downloaded.', 'success');
+      } catch (innerErr) {
+        showToast(errorMessage(innerErr, 'Failed to export your data.'));
+      }
     } finally {
       setPrivacyBusy('');
     }
@@ -507,10 +520,15 @@ const Dashboard = () => {
     if (!window.confirm('Withdraw consent? Botnoob will stop future processing. We recommend deleting your account afterwards.')) return;
     setPrivacyBusy('withdraw');
     try {
-      await api.post('/user/consent/withdraw');
+      await api.post('/api/auth/user/consent/withdraw', {}, { withCredentials: true });
       showToast('Consent withdrawn.', 'success');
     } catch (err) {
-      showToast(errorMessage(err, 'Failed to withdraw consent.'));
+      try {
+        await api.post('/user/consent/withdraw', {}, { withCredentials: true });
+        showToast('Consent withdrawn.', 'success');
+      } catch (innerErr) {
+        showToast(errorMessage(innerErr, 'Failed to withdraw consent.'));
+      }
     } finally {
       setPrivacyBusy('');
     }
@@ -523,14 +541,23 @@ const Dashboard = () => {
     }
     setPrivacyBusy('delete');
     try {
-      await api.delete('/user/account', { data: { confirm: 'DELETE' } });
+      await api.delete('/api/auth/user/account', { data: { confirm: 'DELETE' }, withCredentials: true });
       setDeleteConfirm('');
       setIsPrivacyOpen(false);
       showToast('Your account and personal data have been deleted.', 'success');
       await logout();
       navigate('/');
     } catch (err) {
-      showToast(errorMessage(err, 'Failed to delete your account.'));
+      try {
+        await api.delete('/user/account', { data: { confirm: 'DELETE' }, withCredentials: true });
+        setDeleteConfirm('');
+        setIsPrivacyOpen(false);
+        showToast('Your account and personal data have been deleted.', 'success');
+        await logout();
+        navigate('/');
+      } catch (innerErr) {
+        showToast(errorMessage(innerErr, 'Failed to delete your account.'));
+      }
     } finally {
       setPrivacyBusy('');
     }

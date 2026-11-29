@@ -34,11 +34,31 @@ export const AuthProvider = ({ children }) => {
   const login = (userData) => setUser(userData);
   const logout = async () => {
     try {
-      await api.post('/auth/logout');
-      setUser(null);
+      if (isSupabaseConfigured && supabase) {
+        await supabase.auth.signOut();
+      }
     } catch (err) {
-      console.error('Logout failed', err);
+      console.error('Supabase signOut failed', err);
     }
+
+    try {
+      await api.post('/api/auth/logout');
+    } catch (err) {
+      try {
+        await api.post('/auth/logout');
+      } catch (innerErr) {
+        console.error('Logout API failed', innerErr);
+      }
+    }
+
+    try {
+      localStorage.clear();
+      sessionStorage.clear();
+    } catch (e) {
+      // ignore
+    }
+
+    setUser(null);
   };
 
   return (

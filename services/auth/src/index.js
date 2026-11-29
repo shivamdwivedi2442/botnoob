@@ -97,20 +97,21 @@ const isEmailConfirmed = (user) => Boolean(user && user.email_confirmed_at);
 
 const setAuthCookies = (res, accessToken, refreshToken) => {
   const secure = process.env.NODE_ENV === 'production';
-  res.cookie('accessToken', accessToken, { httpOnly: true, secure, sameSite: 'strict' });
-  res.cookie('refreshToken', refreshToken, { httpOnly: true, secure, sameSite: 'strict' });
+  const options = { httpOnly: true, secure, sameSite: 'strict', path: '/' };
+  res.cookie('accessToken', accessToken, options);
+  res.cookie('refreshToken', refreshToken, options);
   res.cookie('X-CSRF-Token', crypto.randomBytes(24).toString('hex'), {
-    httpOnly: false,
-    secure,
-    sameSite: 'strict'
+    ...options,
+    httpOnly: false
   });
 };
 
 const clearAuthCookies = (res) => {
   const secure = process.env.NODE_ENV === 'production';
-  res.clearCookie('accessToken', { secure, sameSite: 'strict' });
-  res.clearCookie('refreshToken', { secure, sameSite: 'strict' });
-  res.clearCookie('X-CSRF-Token', { secure, sameSite: 'strict' });
+  const options = { httpOnly: true, secure, sameSite: 'strict', path: '/' };
+  res.clearCookie('accessToken', options);
+  res.clearCookie('refreshToken', options);
+  res.clearCookie('X-CSRF-Token', { ...options, httpOnly: false });
 };
 
 const publicUser = (user) => ({
@@ -291,9 +292,19 @@ app.post('/signup', async (req, res) => {
 // 3. Login
 app.post('/login', authLimiter, async (req, res) => {
   const email = (req.body?.email || '').trim().toLowerCase();
-  const { password } = req.body || {};
+  const { password, turnstile_token } = req.body || {};
   if (!email || !password) {
     return res.status(400).json({ message: 'Email and password are required' });
+  }
+
+  // Preliminary Turnstile check
+  let turnstilePassed = true;
+  if (turnstile_token) {
+    try {
+      turnstilePassed = await verifyTurnstile(turnstile_token, clientIp(req));
+    } catch (err) {
+      console.error('Turnstile verification error:', err.message);
+    }
   }
 
   try {
@@ -320,7 +331,15 @@ app.post('/login', authLimiter, async (req, res) => {
 
     try {
       const { configured, user: supabaseUser } = await getSupabaseUserByEmail(email);
-      if (configured && (!supabaseUser || !isEmailConfirmed(supabaseUser))) {
+      const isVerified = configured && isEmailConfirmed(supabaseUser);
+
+      // Enforce Turnstile if verification failed AND user is not verified
+      if (!turnstilePassed && !isVerified) {
+        audit('auth.turnstile.failure', { email: maskEmail(email), ip: clientIp(req) });
+        return res.status(403).json({ message: 'Security check failed. Please try again.' });
+      }
+
+      if (configured && !isVerified) {
         return res.status(403).json({ error: 'Email not verified', message: 'Email not verified' });
       }
     } catch (err) {
@@ -357,10 +376,7 @@ app.post('/logout', async (req, res) => {
     }
   }
 
-  const secure = process.env.NODE_ENV === 'production';
-  res.clearCookie('accessToken', { secure, sameSite: 'strict' });
-  res.clearCookie('refreshToken', { secure, sameSite: 'strict' });
-  res.clearCookie('X-CSRF-Token', { secure, sameSite: 'strict' });
+  clearAuthCookies(res);
   audit('auth.logout', { ip: clientIp(req), userAgent: clientUserAgent(req) });
   res.json({ message: 'Logged out' });
 });
@@ -532,14 +548,29 @@ app.post('/refresh', async (req, res) => {
 // 6. Session Exchange (Supabase OTP -> BotNoob cookies)
 app.post('/session/exchange', authLimiter, async (req, res) => {
   try {
-    const { session_token, password } = ExchangeSchema.parse(req.body);
+    const { session_token, turnstile_token, password } = ExchangeSchema.parse(req.body);
+
+    let turnstilePassed = true;
+    if (turnstile_token) {
+      try {
+        turnstilePassed = await verifyTurnstile(turnstile_token, clientIp(req));
+      } catch (err) {
+        console.error('Turnstile verification error:', err.message);
+      }
+    }
 
     const supabaseUser = await getSupabaseUserFromToken(session_token);
     if (!supabaseUser) {
       return res.status(401).json({ error: 'Invalid or expired session' });
     }
 
-    if (!isEmailConfirmed(supabaseUser)) {
+    const isVerified = isEmailConfirmed(supabaseUser);
+    if (!turnstilePassed && !isVerified) {
+      audit('auth.turnstile.failure', { email: maskEmail(supabaseUser.email), ip: clientIp(req) });
+      return res.status(403).json({ message: 'Security check failed. Please try again.' });
+    }
+
+    if (!isVerified) {
       return res.status(403).json({ error: 'Email not verified', message: 'Email not verified' });
     }
 
@@ -615,7 +646,7 @@ app.post('/session/sync-password', authLimiter, async (req, res) => {
 });
 
 // DPDP data rights: export a copy of the authenticated user's personal data.
-app.get('/user/export-data', requireUser, async (req, res) => {
+const handleDataExport = async (req, res) => {
   try {
     const userId = req.user.id;
     const [profile, bots, aiKeys, tickets, transactions, razorpayOrders, razorpayPayments, consents, collaborations] =
@@ -687,10 +718,13 @@ app.get('/user/export-data', requireUser, async (req, res) => {
     console.error('Data export failed:', err.message);
     res.status(500).json({ error: 'Data export failed' });
   }
-});
+};
+
+app.get('/user/export-data', requireUser, handleDataExport);
+app.get('/auth/user/export-data', requireUser, handleDataExport);
 
 // DPDP data rights: erase the account and personal data.
-app.delete('/user/account', requireUser, async (req, res) => {
+const handleAccountDeletion = async (req, res) => {
   if (req.body?.confirm !== 'DELETE') {
     return res.status(400).json({
       error: 'CONFIRMATION_REQUIRED',
@@ -734,10 +768,13 @@ app.delete('/user/account', requireUser, async (req, res) => {
     console.error('Account deletion failed:', err.message);
     res.status(500).json({ error: 'Account deletion failed' });
   }
-});
+};
+
+app.delete('/user/account', requireUser, handleAccountDeletion);
+app.delete('/auth/user/account', requireUser, handleAccountDeletion);
 
 // DPDP data rights: withdraw consent.
-app.post('/user/consent/withdraw', requireUser, async (req, res) => {
+const handleConsentWithdrawal = async (req, res) => {
   try {
     const result = await pool.query(
       'UPDATE consent_records SET withdrawn_at = NOW() WHERE user_id = $1 AND withdrawn_at IS NULL RETURNING id',
@@ -759,7 +796,10 @@ app.post('/user/consent/withdraw', requireUser, async (req, res) => {
     console.error('Consent withdrawal failed:', err.message);
     res.status(500).json({ error: 'Consent withdrawal failed' });
   }
-});
+};
+
+app.post('/user/consent/withdraw', requireUser, handleConsentWithdrawal);
+app.post('/auth/user/consent/withdraw', requireUser, handleConsentWithdrawal);
 
 app.get('/health', (req, res) => res.json({ status: 'UP', service: 'auth-service' }));
 
