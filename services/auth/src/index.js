@@ -532,13 +532,7 @@ app.post('/refresh', async (req, res) => {
 // 6. Session Exchange (Supabase OTP -> BotNoob cookies)
 app.post('/session/exchange', authLimiter, async (req, res) => {
   try {
-    const { session_token, turnstile_token, password } = ExchangeSchema.parse(req.body);
-
-    const isHuman = await verifyTurnstile(turnstile_token, clientIp(req));
-    if (!isHuman) {
-      audit('auth.turnstile.failure', { ip: clientIp(req), userAgent: clientUserAgent(req) });
-      return res.status(403).json({ error: 'Turnstile verification failed' });
-    }
+    const { session_token, password } = ExchangeSchema.parse(req.body);
 
     const supabaseUser = await getSupabaseUserFromToken(session_token);
     if (!supabaseUser) {
