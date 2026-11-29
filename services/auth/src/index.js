@@ -649,46 +649,66 @@ app.post('/session/sync-password', authLimiter, async (req, res) => {
 const handleDataExport = async (req, res) => {
   try {
     const userId = req.user.id;
-    const [profile, bots, aiKeys, tickets, transactions, razorpayOrders, razorpayPayments, consents, collaborations] =
-      await Promise.all([
-        pool.query(
-          'SELECT id, email, role, plan_tier, plan_expires_at, is_banned, created_at, updated_at FROM users WHERE id = $1',
-          [userId]
-        ),
-        pool.query(
-          'SELECT id, name, platform, github_repo_url, runtime, status, created_at, updated_at FROM bots WHERE owner_id = $1 ORDER BY created_at',
-          [userId]
-        ),
-        pool.query('SELECT id, provider, created_at FROM user_ai_keys WHERE user_id = $1 ORDER BY created_at', [userId]),
-        pool.query(
-          'SELECT id, subject, message, status, priority, replies, created_at, updated_at FROM support_tickets WHERE user_id = $1 ORDER BY created_at',
-          [userId]
-        ),
-        pool.query(
-          'SELECT id, amount, status, upi_id, transaction_ref, plan_name, coupon_code, gateway_payment_id, created_at FROM swiftupi_transactions WHERE user_id = $1 ORDER BY created_at',
-          [userId]
-        ),
-        pool.query(
-          'SELECT order_id, plan_name, amount, currency, duration_days, status, created_at FROM razorpay_orders WHERE user_id = $1 ORDER BY created_at',
-          [userId]
-        ),
-        pool.query(
-          'SELECT payment_id, order_id, plan_name, amount, status, created_at FROM razorpay_payments WHERE user_id = $1 ORDER BY created_at',
-          [userId]
-        ),
-        pool.query(
-          'SELECT consent_version, consent_text, age_confirmed, ip_address, accepted_at, withdrawn_at FROM consent_records WHERE user_id = $1 ORDER BY accepted_at DESC',
-          [userId]
-        ),
-        pool.query(
-          `SELECT bc.bot_id, b.name AS bot_name, bc.role, bc.created_at
-             FROM bot_collaborators bc
-             JOIN bots b ON b.id = bc.bot_id
-            WHERE bc.user_id = $1
-            ORDER BY bc.created_at`,
-          [userId]
-        )
-      ]);
+
+    const safeQuery = async (queryText, params) => {
+      try {
+        const result = await pool.query(queryText, params);
+        return result.rows;
+      } catch (err) {
+        console.error(`Data export subquery failed (${queryText.slice(0, 40)}...):`, err.message);
+        return [];
+      }
+    };
+
+    const profileRows = await safeQuery(
+      'SELECT id, email, role, plan_tier, plan_expires_at, is_banned, created_at, updated_at FROM users WHERE id = $1',
+      [userId]
+    );
+    const profile = profileRows[0] || null;
+
+    const bots = await safeQuery(
+      'SELECT id, name, platform, github_repo_url, runtime, status, created_at, updated_at FROM bots WHERE owner_id = $1 ORDER BY created_at',
+      [userId]
+    );
+
+    const aiKeys = await safeQuery(
+      'SELECT id, provider, created_at FROM user_ai_keys WHERE user_id = $1 ORDER BY created_at',
+      [userId]
+    );
+
+    const tickets = await safeQuery(
+      'SELECT id, subject, message, status, priority, replies, created_at, updated_at FROM support_tickets WHERE user_id = $1 ORDER BY created_at',
+      [userId]
+    );
+
+    const transactions = await safeQuery(
+      'SELECT id, amount, status, upi_id, transaction_ref, plan_name, coupon_code, gateway_payment_id, created_at FROM swiftupi_transactions WHERE user_id = $1 ORDER BY created_at',
+      [userId]
+    );
+
+    const razorpayOrders = await safeQuery(
+      'SELECT order_id, plan_name, amount, currency, duration_days, status, created_at FROM razorpay_orders WHERE user_id = $1 ORDER BY created_at',
+      [userId]
+    );
+
+    const razorpayPayments = await safeQuery(
+      'SELECT payment_id, order_id, plan_name, amount, status, created_at FROM razorpay_payments WHERE user_id = $1 ORDER BY created_at',
+      [userId]
+    );
+
+    const consents = await safeQuery(
+      'SELECT consent_version, consent_text, age_confirmed, ip_address, accepted_at, withdrawn_at FROM consent_records WHERE user_id = $1 ORDER BY accepted_at DESC',
+      [userId]
+    );
+
+    const collaborations = await safeQuery(
+      `SELECT bc.bot_id, b.name AS bot_name, bc.role, bc.created_at
+         FROM bot_collaborators bc
+         JOIN bots b ON b.id = bc.bot_id
+        WHERE bc.user_id = $1
+        ORDER BY bc.created_at`,
+      [userId]
+    );
 
     audit('user.data.export', {
       userId,
@@ -702,17 +722,17 @@ const handleDataExport = async (req, res) => {
     res.json({
       exported_at: new Date().toISOString(),
       notice: 'This export contains your account, bot, support, payment and consent records. Encrypted secrets (bot tokens, environment variables and BYOK keys) are intentionally excluded.',
-      profile: profile.rows[0] || null,
-      bots: bots.rows,
-      ai_keys: aiKeys.rows,
-      support_tickets: tickets.rows,
+      profile,
+      bots,
+      ai_keys: aiKeys,
+      support_tickets: tickets,
       payments: {
-        swiftupi_transactions: transactions.rows,
-        razorpay_orders: razorpayOrders.rows,
-        razorpay_payments: razorpayPayments.rows
+        swiftupi_transactions: transactions,
+        razorpay_orders: razorpayOrders,
+        razorpay_payments: razorpayPayments
       },
-      collaborations: collaborations.rows,
-      consent_records: consents.rows
+      collaborations,
+      consent_records: consents
     });
   } catch (err) {
     console.error('Data export failed:', err.message);
