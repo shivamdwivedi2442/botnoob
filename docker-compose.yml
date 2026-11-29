@@ -5,6 +5,7 @@ services:
       - "8080:80"
     volumes:
       - ./api-gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./logs/nginx:/var/log/nginx
     depends_on:
       - auth-service
       - bots-service
@@ -25,6 +26,13 @@ services:
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
       - ACCESS_TOKEN_SECRET=${ACCESS_TOKEN_SECRET:-access-secret}
       - REFRESH_TOKEN_SECRET=${REFRESH_TOKEN_SECRET:-refresh-secret}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - TURNSTILE_SECRET_KEY=${TURNSTILE_SECRET_KEY}
+      - TURNSTILE_BYPASS=${TURNSTILE_BYPASS:-false}
+      - AUDIT_LOG_DIR=/app/logs
+      - AUDIT_LOG_RETENTION_DAYS=${AUDIT_LOG_RETENTION_DAYS:-365}
+    volumes:
+      - ./logs/auth:/app/logs
     depends_on:
       - redis
 
@@ -71,6 +79,7 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost}
       - ACCESS_TOKEN_SECRET=${ACCESS_TOKEN_SECRET:-access-secret}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
       - SWIFTUPI_BASE_URL=${SWIFTUPI_BASE_URL:-http://host.docker.internal:5000}
@@ -101,6 +110,7 @@ services:
       - SUPABASE_URL=${SUPABASE_URL}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
       - ACCESS_TOKEN_SECRET=${ACCESS_TOKEN_SECRET:-access-secret}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
     depends_on:
       - redis
 
@@ -108,6 +118,13 @@ services:
     image: redis:alpine
     ports:
       - "6379:6379"
+
+  log-retention:
+    image: alpine:3.20
+    volumes:
+      - ./logs:/logs
+    command: sh -c "while true; do find /logs -type f -mtime +365 -delete 2>/dev/null; sleep 86400; done"
+    restart: unless-stopped
 
   frontend:
     build:

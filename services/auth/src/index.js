@@ -4,6 +4,8 @@ const { Pool } = require('pg');
 const { securityMiddleware, authLimiter, generateTokens, verifyToken, verifyTurnstile, encrypt, argon2, z } = require('../../shared/security');
 const redisClient = require('../../shared/redisClient');
 const { ensurePlanColumns, resolveUserPlan } = require('../../shared/plans');
+const { audit, startAuditRetention } = require('../../shared/auditLog');
+const { CONSENT_VERSION, ensureConsentTable, recordConsent } = require('../../shared/consent');
 
 const app = express();
 const connectionString = process.env.DATABASE_URL;
@@ -15,6 +17,33 @@ const pool = new Pool({
 pool.on('error', (err) => console.error('Unexpected database pool error:', err.message));
 
 const normalizeEmail = (value) => (value || '').trim().toLowerCase();
+
+const maskEmail = (value) => {
+  const email = normalizeEmail(value);
+  const at = email.indexOf('@');
+  if (at <= 0) return '***';
+  return `${email.slice(0, 2)}***${email.slice(at)}`;
+};
+
+const normalizeIp = (value) => {
+  const ip = String(value || '').split(',')[0].trim();
+  if (!ip) return null;
+  return ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+};
+
+const clientIp = (req) => normalizeIp(req.ip || req.headers['x-forwarded-for']);
+
+const clientUserAgent = (req) => String(req.headers['user-agent'] || '').slice(0, 512);
+
+const hasValidConsent = (body) =>
+  body?.consent_accepted === true &&
+  body?.age_confirmed === true &&
+  body?.consent_version === CONSENT_VERSION;
+
+const findUserIdByEmail = async (email) => {
+  const result = await pool.query('SELECT id FROM users WHERE email = $1', [normalizeEmail(email)]);
+  return result.rows[0]?.id || null;
+};
 
 const getSupabaseAdminConfig = () => {
   const url = (process.env.SUPABASE_URL || '').trim().replace(/\/$/, '');
@@ -77,6 +106,13 @@ const setAuthCookies = (res, accessToken, refreshToken) => {
   });
 };
 
+const clearAuthCookies = (res) => {
+  const secure = process.env.NODE_ENV === 'production';
+  res.clearCookie('accessToken', { secure, sameSite: 'strict' });
+  res.clearCookie('refreshToken', { secure, sameSite: 'strict' });
+  res.clearCookie('X-CSRF-Token', { secure, sameSite: 'strict' });
+};
+
 const publicUser = (user) => ({
   id: user.id,
   email: user.email,
@@ -116,7 +152,7 @@ const upsertLocalUser = async (email, { password, updatePassword = false } = {})
      ON CONFLICT (email) DO UPDATE
        SET updated_at = NOW(),
            password_hash = CASE WHEN $3::boolean THEN EXCLUDED.password_hash ELSE users.password_hash END
-     RETURNING id, email, role`,
+     RETURNING id, email, role, (xmax = 0) AS created`,
     [email, passwordHash, updatePassword]
   );
   return result.rows[0];
@@ -128,13 +164,69 @@ const upsertSupabaseUser = async (supabaseUser, { password, updatePassword = fal
   return upsertLocalUser(email, { password, updatePassword });
 };
 
+const deleteSupabaseUser = async (supabaseUserId) => {
+  const config = getSupabaseAdminConfig();
+  if (!config || !supabaseUserId) return;
+
+  const response = await fetch(`${config.url}/auth/v1/admin/users/${encodeURIComponent(supabaseUserId)}`, {
+    method: 'DELETE',
+    headers: {
+      apikey: config.serviceRoleKey,
+      Authorization: `Bearer ${config.serviceRoleKey}`
+    }
+  });
+
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Supabase user deletion failed with status ${response.status}`);
+  }
+};
+
+const resolveRequestUser = async (req) => {
+  const token = req.cookies.accessToken;
+
+  if (token) {
+    try {
+      const decoded = verifyToken(token, process.env.ACCESS_TOKEN_SECRET || 'access-secret');
+      const result = await pool.query(
+        'SELECT id, email, role, plan_tier, plan_expires_at, is_banned, created_at FROM users WHERE id = $1',
+        [decoded.id]
+      );
+      if (result.rows[0]) return result.rows[0];
+    } catch (err) {
+      // Fall through to Supabase session authentication.
+    }
+  }
+
+  const supabaseToken = getBearerToken(req);
+  if (!supabaseToken) return null;
+
+  const supabaseUser = await getSupabaseUserFromToken(supabaseToken);
+  if (!supabaseUser) return null;
+  return upsertSupabaseUser(supabaseUser);
+};
+
+const requireUser = async (req, res, next) => {
+  try {
+    const user = await resolveRequestUser(req);
+    if (!user) return res.status(401).json({ error: 'Unauthorized' });
+    req.user = user;
+    return next();
+  } catch (err) {
+    console.error('Request authentication failed:', err.message);
+    return res.status(401).json({ error: 'Invalid or expired session' });
+  }
+};
+
 app.use(express.json());
 securityMiddleware(app);
 
 const ExchangeSchema = z.object({
   session_token: z.string().min(1),
   turnstile_token: z.string().optional(),
-  password: z.string().optional()
+  password: z.string().optional(),
+  consent_accepted: z.boolean().optional(),
+  age_confirmed: z.boolean().optional(),
+  consent_version: z.string().optional()
 });
 
 const SyncPasswordSchema = z.object({
@@ -161,17 +253,36 @@ app.post('/signup', async (req, res) => {
   if (!email || !password) {
     return res.status(400).json({ message: 'Email and password are required' });
   }
+  if (!hasValidConsent(req.body)) {
+    return res.status(400).json({
+      error: 'CONSENT_REQUIRED',
+      message: 'You must accept the Privacy Notice and confirm that you are 18 or older.'
+    });
+  }
   try {
     const hashedPassword = await argon2.hash(password);
-    await pool.query(
-      'INSERT INTO users (email, password_hash) VALUES ($1, $2)',
+    const result = await pool.query(
+      'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email, role',
       [email, hashedPassword]
     );
+    const user = result.rows[0];
+    await recordConsent(pool, user.id, {
+      ipAddress: clientIp(req),
+      userAgent: clientUserAgent(req),
+      ageConfirmed: true
+    });
+    audit('auth.signup.success', {
+      userId: user.id,
+      email: maskEmail(email),
+      ip: clientIp(req),
+      userAgent: clientUserAgent(req)
+    });
     res.json({ message: 'Signup successful. Code sent to email.' });
   } catch (err) {
     if (err.code === '23505') {
       res.status(400).json({ message: 'User already exists' });
     } else {
+      console.error('Signup failed:', err.message);
       res.status(500).json({ message: 'Signup failed' });
     }
   }
@@ -199,6 +310,11 @@ app.post('/login', authLimiter, async (req, res) => {
     }
 
     if (!user || !validPassword) {
+      audit('auth.login.failure', {
+        email: maskEmail(email),
+        ip: clientIp(req),
+        userAgent: clientUserAgent(req)
+      });
       return res.status(401).json({ message: 'Invalid email or password' });
     }
 
@@ -219,6 +335,11 @@ app.post('/login', authLimiter, async (req, res) => {
     );
 
     setAuthCookies(res, accessToken, refreshToken);
+    audit('auth.login.success', {
+      userId: user.id,
+      ip: clientIp(req),
+      userAgent: clientUserAgent(req)
+    });
     res.json({ message: 'Success', user: publicUser(user) });
   } catch (err) {
     res.status(500).json({ message: 'Login failed' });
@@ -240,6 +361,7 @@ app.post('/logout', async (req, res) => {
   res.clearCookie('accessToken', { secure, sameSite: 'strict' });
   res.clearCookie('refreshToken', { secure, sameSite: 'strict' });
   res.clearCookie('X-CSRF-Token', { secure, sameSite: 'strict' });
+  audit('auth.logout', { ip: clientIp(req), userAgent: clientUserAgent(req) });
   res.json({ message: 'Logged out' });
 });
 
@@ -300,7 +422,25 @@ app.post('/oauth-exchange', authLimiter, async (req, res) => {
       return res.status(400).json({ message: 'OAuth account has no email address' });
     }
 
+    const existingUserId = await findUserIdByEmail(supabaseUser.email);
+    const consentValid = hasValidConsent(req.body);
+    if (!existingUserId && !consentValid) {
+      return res.status(400).json({
+        error: 'CONSENT_REQUIRED',
+        message: 'Create an account through Sign Up so you can accept the Privacy Notice and confirm you are 18 or older.'
+      });
+    }
+
     const user = await upsertSupabaseUser(supabaseUser);
+    if (consentValid) {
+      await recordConsent(pool, user.id, {
+        ipAddress: clientIp(req),
+        userAgent: clientUserAgent(req),
+        ageConfirmed: true
+      });
+      audit('consent.recorded', { userId: user.id, source: 'oauth', version: CONSENT_VERSION });
+    }
+
     const { accessToken, refreshToken } = generateTokens(user);
     await pool.query(
       'INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, $3) ON CONFLICT (token) DO NOTHING',
@@ -308,6 +448,12 @@ app.post('/oauth-exchange', authLimiter, async (req, res) => {
     );
 
     setAuthCookies(res, accessToken, refreshToken);
+    audit('auth.login.success', {
+      userId: user.id,
+      method: 'oauth',
+      ip: clientIp(req),
+      userAgent: clientUserAgent(req)
+    });
     res.json({ message: 'Success', user: publicUser(user) });
   } catch (err) {
     console.error('OAuth exchange failed:', err.message);
@@ -388,8 +534,11 @@ app.post('/session/exchange', authLimiter, async (req, res) => {
   try {
     const { session_token, turnstile_token, password } = ExchangeSchema.parse(req.body);
 
-    const isHuman = await verifyTurnstile(turnstile_token);
-    if (!isHuman) return res.status(403).json({ error: 'Turnstile verification failed' });
+    const isHuman = await verifyTurnstile(turnstile_token, clientIp(req));
+    if (!isHuman) {
+      audit('auth.turnstile.failure', { ip: clientIp(req), userAgent: clientUserAgent(req) });
+      return res.status(403).json({ error: 'Turnstile verification failed' });
+    }
 
     const supabaseUser = await getSupabaseUserFromToken(session_token);
     if (!supabaseUser) {
@@ -400,10 +549,28 @@ app.post('/session/exchange', authLimiter, async (req, res) => {
       return res.status(403).json({ error: 'Email not verified', message: 'Email not verified' });
     }
 
+    const existingUserId = await findUserIdByEmail(supabaseUser.email);
+    const consentValid = hasValidConsent(req.body);
+    if (!existingUserId && !consentValid) {
+      return res.status(400).json({
+        error: 'CONSENT_REQUIRED',
+        message: 'You must accept the Privacy Notice and confirm that you are 18 or older.'
+      });
+    }
+
     const user = await upsertSupabaseUser(supabaseUser, {
       password,
       updatePassword: Boolean(password)
     });
+    if (consentValid) {
+      await recordConsent(pool, user.id, {
+        ipAddress: clientIp(req),
+        userAgent: clientUserAgent(req),
+        ageConfirmed: true
+      });
+      audit('consent.recorded', { userId: user.id, source: 'email_signup', version: CONSENT_VERSION });
+    }
+
     const { accessToken, refreshToken } = generateTokens(user);
 
     await pool.query(
@@ -412,6 +579,12 @@ app.post('/session/exchange', authLimiter, async (req, res) => {
     );
 
     setAuthCookies(res, accessToken, refreshToken);
+    audit('auth.login.success', {
+      userId: user.id,
+      method: 'email_signup',
+      ip: clientIp(req),
+      userAgent: clientUserAgent(req)
+    });
     res.json({ message: 'Success', user: publicUser(user) });
   } catch (err) {
     if (err instanceof z.ZodError) {
@@ -447,6 +620,153 @@ app.post('/session/sync-password', authLimiter, async (req, res) => {
   }
 });
 
+// DPDP data rights: export a copy of the authenticated user's personal data.
+app.get('/user/export-data', requireUser, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const [profile, bots, aiKeys, tickets, transactions, razorpayOrders, razorpayPayments, consents, collaborations] =
+      await Promise.all([
+        pool.query(
+          'SELECT id, email, role, plan_tier, plan_expires_at, is_banned, created_at, updated_at FROM users WHERE id = $1',
+          [userId]
+        ),
+        pool.query(
+          'SELECT id, name, platform, github_repo_url, runtime, status, created_at, updated_at FROM bots WHERE owner_id = $1 ORDER BY created_at',
+          [userId]
+        ),
+        pool.query('SELECT id, provider, created_at FROM user_ai_keys WHERE user_id = $1 ORDER BY created_at', [userId]),
+        pool.query(
+          'SELECT id, subject, message, status, priority, replies, created_at, updated_at FROM support_tickets WHERE user_id = $1 ORDER BY created_at',
+          [userId]
+        ),
+        pool.query(
+          'SELECT id, amount, status, upi_id, transaction_ref, plan_name, coupon_code, gateway_payment_id, created_at FROM swiftupi_transactions WHERE user_id = $1 ORDER BY created_at',
+          [userId]
+        ),
+        pool.query(
+          'SELECT order_id, plan_name, amount, currency, duration_days, status, created_at FROM razorpay_orders WHERE user_id = $1 ORDER BY created_at',
+          [userId]
+        ),
+        pool.query(
+          'SELECT payment_id, order_id, plan_name, amount, status, created_at FROM razorpay_payments WHERE user_id = $1 ORDER BY created_at',
+          [userId]
+        ),
+        pool.query(
+          'SELECT consent_version, consent_text, age_confirmed, ip_address, accepted_at, withdrawn_at FROM consent_records WHERE user_id = $1 ORDER BY accepted_at DESC',
+          [userId]
+        ),
+        pool.query(
+          `SELECT bc.bot_id, b.name AS bot_name, bc.role, bc.created_at
+             FROM bot_collaborators bc
+             JOIN bots b ON b.id = bc.bot_id
+            WHERE bc.user_id = $1
+            ORDER BY bc.created_at`,
+          [userId]
+        )
+      ]);
+
+    audit('user.data.export', {
+      userId,
+      ip: clientIp(req),
+      userAgent: clientUserAgent(req)
+    });
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="botnoob-data-export-${userId}.json"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      exported_at: new Date().toISOString(),
+      notice: 'This export contains your account, bot, support, payment and consent records. Encrypted secrets (bot tokens, environment variables and BYOK keys) are intentionally excluded.',
+      profile: profile.rows[0] || null,
+      bots: bots.rows,
+      ai_keys: aiKeys.rows,
+      support_tickets: tickets.rows,
+      payments: {
+        swiftupi_transactions: transactions.rows,
+        razorpay_orders: razorpayOrders.rows,
+        razorpay_payments: razorpayPayments.rows
+      },
+      collaborations: collaborations.rows,
+      consent_records: consents.rows
+    });
+  } catch (err) {
+    console.error('Data export failed:', err.message);
+    res.status(500).json({ error: 'Data export failed' });
+  }
+});
+
+// DPDP data rights: erase the account and personal data.
+app.delete('/user/account', requireUser, async (req, res) => {
+  if (req.body?.confirm !== 'DELETE') {
+    return res.status(400).json({
+      error: 'CONFIRMATION_REQUIRED',
+      message: 'Send { "confirm": "DELETE" } to permanently delete your account.'
+    });
+  }
+
+  const user = req.user;
+
+  try {
+    await pool.query('UPDATE refresh_tokens SET revoked = true WHERE user_id = $1', [user.id]);
+
+    try {
+      const { configured, user: supabaseUser } = await getSupabaseUserByEmail(user.email);
+      if (configured && supabaseUser) {
+        await deleteSupabaseUser(supabaseUser.id);
+      }
+    } catch (err) {
+      console.error('Identity provider deletion failed:', err.message);
+      return res.status(502).json({
+        error: 'IDENTITY_DELETE_FAILED',
+        message: 'We could not delete your identity-provider record, so no data was deleted. Please contact the Grievance Officer.'
+      });
+    }
+
+    const result = await pool.query('DELETE FROM users WHERE id = $1 RETURNING id', [user.id]);
+    if (!result.rowCount) return res.status(404).json({ error: 'User not found' });
+
+    clearAuthCookies(res);
+    audit('user.account.deleted', {
+      userId: user.id,
+      ip: clientIp(req),
+      userAgent: clientUserAgent(req)
+    });
+
+    res.json({
+      message:
+        'Your account and personal data have been deleted. Financial records required by tax and accounting law are retained without your account identifiers.'
+    });
+  } catch (err) {
+    console.error('Account deletion failed:', err.message);
+    res.status(500).json({ error: 'Account deletion failed' });
+  }
+});
+
+// DPDP data rights: withdraw consent.
+app.post('/user/consent/withdraw', requireUser, async (req, res) => {
+  try {
+    const result = await pool.query(
+      'UPDATE consent_records SET withdrawn_at = NOW() WHERE user_id = $1 AND withdrawn_at IS NULL RETURNING id',
+      [req.user.id]
+    );
+
+    audit('user.consent.withdrawn', {
+      userId: req.user.id,
+      ip: clientIp(req),
+      userAgent: clientUserAgent(req)
+    });
+
+    res.json({
+      message:
+        'Consent withdrawn. Botnoob will stop processing your personal data for the consented purposes. Because Botnoob cannot operate an account without this consent, we recommend deleting your account.',
+      withdrawn_records: result.rowCount
+    });
+  } catch (err) {
+    console.error('Consent withdrawal failed:', err.message);
+    res.status(500).json({ error: 'Consent withdrawal failed' });
+  }
+});
+
 app.get('/health', (req, res) => res.json({ status: 'UP', service: 'auth-service' }));
 
 const PORT = Number(process.env.PORT) || 4001;
@@ -454,6 +774,8 @@ const HOST = process.env.HOST || '0.0.0.0';
 
 const start = async () => {
   await ensurePlanColumns(pool);
+  await ensureConsentTable(pool);
+  startAuditRetention();
 
   const server = app.listen(PORT, HOST, () => {
     console.log(`Auth Service running on ${HOST}:${PORT}`);
