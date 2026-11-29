@@ -15,9 +15,11 @@ const auth = createAuthMiddleware(pool);
 const USE_DOCKER = process.env.USE_DOCKER === 'true';
 const RUNNER_PATH = path.join(__dirname, '..', 'runner.js');
 const REPO_RUNNER_PATH = path.join(__dirname, '..', 'repoRunner.js');
+const WORKSPACE_RUNNER_PATH = path.join(__dirname, '..', 'workspaceRunner.js');
 const REPO_ROOT = process.env.BOT_REPO_ROOT || path.join(os.tmpdir(), 'botnoob-repos');
 const CUSTOM_CODE_DIR = path.join(os.tmpdir(), 'botnoob-custom-code');
 const SCRIPT_FILES = ['index.js', 'bot.js'];
+const ENTRY_FILES = { nodejs: 'bot.js', python: 'bot.py' };
 const LOG_LIMIT = 500;
 const PLAN_LIMITS = { free_byok: 10, byok_pro: 25, botnoob_ultra: 100 };
 
@@ -26,6 +28,41 @@ const logBuffers = new Map();
 let redisReady = false;
 
 const isUuid = (value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value || '');
+
+const normalizeRuntime = (value) => (String(value || '').toLowerCase() === 'python' ? 'python' : 'nodejs');
+const workspaceEntryFor = (runtime) => ENTRY_FILES[normalizeRuntime(runtime)];
+
+const isSafeRelativePath = (value) => {
+  const raw = String(value || '').trim();
+  if (!raw || raw.length > 300) return false;
+  if (raw.includes('\0')) return false;
+  const normalized = raw.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) return false;
+  const parts = normalized.split('/');
+  if (parts.some((part) => part === '..' || part === '.' || part === '')) return false;
+  if (normalized === '.env') return false;
+  return true;
+};
+
+const normalizeBotFiles = (raw) => {
+  let parsed = raw;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch (err) {
+      return {};
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+
+  const files = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    const filePath = String(key || '').trim().replace(/\\/g, '/');
+    if (!isSafeRelativePath(filePath)) continue;
+    files[filePath] = String(value ?? '');
+  }
+  return files;
+};
 
 const PID_DIR = path.join(os.tmpdir(), 'botnoob-runners');
 try {
@@ -275,6 +312,26 @@ const stageCustomCode = (botId, code) => {
   return fullPath;
 };
 
+const syncBotWorkspace = (botId, files) => {
+  const root = repoDirFor(botId);
+  const entries = Object.entries(normalizeBotFiles(files));
+  const written = [];
+
+  for (const [relativePath, contents] of entries) {
+    const fullPath = path.resolve(root, relativePath);
+    const relative = path.relative(root, fullPath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      console.error(`Refusing to write unsafe bot file path: ${relativePath}`);
+      continue;
+    }
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, contents, 'utf8');
+    written.push(relativePath);
+  }
+
+  return { root, written };
+};
+
 const initRedis = async () => {
   try {
     if (typeof redisClient.connect === 'function') {
@@ -393,6 +450,7 @@ const safeBot = (bot, extra = {}) => ({
   name: bot.name,
   platform: bot.platform,
   status: extra.status || bot.status,
+  runtime: normalizeRuntime(bot.runtime),
   github_repo_url: bot.github_repo_url || null,
   created_at: bot.created_at,
   updated_at: bot.updated_at,
@@ -467,10 +525,35 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
   const repoUrl = String(bot.github_repo_url || '').trim();
   const customEnv = decryptEnvVars(bot.encrypted_env_vars);
   const customCode = typeof bot.custom_code === 'string' ? bot.custom_code : '';
-  const customCodeFile = customCode.trim() ? stageCustomCode(botId, customCode) : '';
+
+  let runtime = normalizeRuntime(bot.runtime);
+  let botFiles = normalizeBotFiles(bot.bot_files);
+  if (Object.keys(botFiles).length === 0 && customCode.trim()) {
+    runtime = 'nodejs';
+    botFiles = { 'bot.js': customCode };
+  }
+  const hasWorkspace = Object.keys(botFiles).length > 0;
+  const entryFile = workspaceEntryFor(runtime);
+  if (hasWorkspace && !Object.prototype.hasOwnProperty.call(botFiles, entryFile)) {
+    botFiles[entryFile] = '';
+  }
+
+  const customCodeFile =
+    !hasWorkspace && customCode.trim() ? stageCustomCode(botId, customCode) : '';
   const envFileContents = buildBotEnvFile(customEnv, token, bot.platform);
 
-  if (repoUrl || customCodeFile) {
+  if (hasWorkspace) {
+    const { root: workspaceDir, written } = syncBotWorkspace(botId, botFiles);
+    appendLog(botId, `Synced ${written.length} workspace file(s) for ${runtime} runtime.`);
+    if (!fs.existsSync(path.join(workspaceDir, 'package.json'))) {
+      await ensureNodeModules(botId);
+    }
+    try {
+      writeBotEnvFile(botId, envFileContents);
+    } catch (err) {
+      appendLog(botId, `Could not write dashboard .env file: ${err.message}`);
+    }
+  } else if (repoUrl || customCodeFile) {
     await ensureNodeModules(botId);
     try {
       writeBotEnvFile(botId, envFileContents);
@@ -489,6 +572,9 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
     BOT_PLATFORM: bot.platform,
     BOT_TOKEN: token,
     BOT_TEMPLATE: template || 'starter',
+    BOT_RUNTIME: runtime,
+    BOT_ENTRY_FILE: entryFile,
+    BOT_WORKSPACE_DIR: path.join(REPO_ROOT, botId),
     BOT_REPO_URL: repoUrl,
     BOT_REPO_ROOT: REPO_ROOT,
     BOT_REPO_DIR: path.join(REPO_ROOT, botId),
@@ -501,7 +587,13 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
 
   let child;
 
-  if (repoUrl || customCodeFile) {
+  if (hasWorkspace) {
+    child = spawn(process.execPath, [WORKSPACE_RUNNER_PATH], {
+      cwd: path.dirname(WORKSPACE_RUNNER_PATH),
+      env,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } else if (repoUrl || customCodeFile) {
     child = spawn(process.execPath, [REPO_RUNNER_PATH], {
       cwd: path.dirname(REPO_RUNNER_PATH),
       env,
@@ -534,11 +626,13 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
 
   runningBots.set(botId, { process: child, startedAt: Date.now() });
   writeTrackedPid(botId, child.pid);
-  const sourceLabel = repoUrl
-    ? 'from GitHub repository'
-    : customCodeFile
-      ? 'from custom code'
-      : 'with built-in AI runner';
+  const sourceLabel = hasWorkspace
+    ? `from ${runtime} workspace`
+    : repoUrl
+      ? 'from GitHub repository'
+      : customCodeFile
+        ? 'from custom code'
+        : 'with built-in AI runner';
   appendLog(botId, `Starting ${bot.platform} bot "${bot.name}" ${sourceLabel} (pid ${child.pid || 'pending'})`);
 
   streamToLogs(botId, child.stdout);
@@ -660,13 +754,25 @@ const sweepExpiredPlans = async () => {
   }
 };
 
+const runtimeSchema = z.enum(['nodejs', 'python']);
+const botFilePathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(300)
+  .refine((value) => isSafeRelativePath(value), 'Use a relative path without ".." or leading slashes');
+const botFilesSchema = z.record(botFilePathSchema, z.string().max(400000));
+
 const deploySchema = z.object({
   name: z.string().trim().min(1).max(80),
   platform: z.enum(['telegram', 'discord']),
   bot_token: z.string().trim().min(10),
   github_repo_url: z.string().trim().url().optional().or(z.literal('')),
   template: z.string().trim().max(50).optional(),
+  runtime: runtimeSchema.optional(),
   code: z.string().max(400000).optional(),
+  files: botFilesSchema.optional(),
+  bot_files: botFilesSchema.optional(),
   env_vars: z
     .union([
       z.record(
@@ -708,7 +814,10 @@ const configSchema = z.object({
       z.string().max(8000)
     )
     .optional(),
-  code: z.string().max(400000).optional()
+  runtime: runtimeSchema.optional(),
+  code: z.string().max(400000).optional(),
+  files: botFilesSchema.optional(),
+  bot_files: botFilesSchema.optional()
 });
 
 app.use(express.json());
@@ -782,11 +891,26 @@ const deployBot = async (req, res) => {
       }
     }
     const encryptedEnvVars = Object.keys(envVars).length > 0 ? encrypt(JSON.stringify(envVars)) : null;
-    const customCode = typeof data.code === 'string' && data.code.trim() ? data.code : null;
+
+    const runtime = normalizeRuntime(data.runtime);
+    const entryFile = workspaceEntryFor(runtime);
+    let files = normalizeBotFiles(data.files || data.bot_files || {});
+    if (Object.keys(files).length === 0 && typeof data.code === 'string' && data.code.trim()) {
+      files = { [entryFile]: data.code };
+    }
+    if (Object.keys(files).length > 0 && !Object.prototype.hasOwnProperty.call(files, entryFile)) {
+      files[entryFile] = '';
+    }
+    const hasFiles = Object.keys(files).length > 0;
+    const customCode = hasFiles
+      ? files[entryFile] || null
+      : typeof data.code === 'string' && data.code.trim()
+        ? data.code
+        : null;
 
     const result = await pool.query(
-      `INSERT INTO bots (owner_id, name, platform, github_repo_url, encrypted_bot_token, encrypted_env_vars, custom_code, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'paused')
+      `INSERT INTO bots (owner_id, name, platform, github_repo_url, encrypted_bot_token, encrypted_env_vars, custom_code, runtime, bot_files, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, 'paused')
        RETURNING *`,
       [
         req.user.id,
@@ -795,7 +919,9 @@ const deployBot = async (req, res) => {
         data.github_repo_url || null,
         encryptedToken,
         encryptedEnvVars,
-        customCode
+        customCode,
+        runtime,
+        JSON.stringify(hasFiles ? files : {})
       ]
     );
 
@@ -953,21 +1079,40 @@ app.get('/bots/:id/config', auth, async (req, res) => {
     if (!bot) return res.status(404).json({ error: 'Bot not found' });
 
     const envVars = decryptEnvVars(bot.encrypted_env_vars);
-    let code = typeof bot.custom_code === 'string' ? bot.custom_code : '';
-    let file = 'bot.js';
-    let source = code ? 'custom' : 'none';
+    let runtime = normalizeRuntime(bot.runtime);
+    let files = normalizeBotFiles(bot.bot_files);
+    let source = 'none';
 
-    if (!code && fs.existsSync(repoDirFor(bot.id))) {
-      const disk = readDiskScript(bot.id);
-      code = disk.code;
-      file = disk.file;
-      source = disk.code ? 'repo' : 'none';
+    if (
+      Object.keys(files).length === 0 &&
+      typeof bot.custom_code === 'string' &&
+      bot.custom_code.trim()
+    ) {
+      runtime = 'nodejs';
+      files = { 'bot.js': bot.custom_code };
     }
+
+    if (Object.keys(files).length > 0) {
+      source = 'workspace';
+    } else if (fs.existsSync(repoDirFor(bot.id))) {
+      const disk = readDiskScript(bot.id);
+      if (disk.code) {
+        files = { [disk.file]: disk.code };
+        source = 'repo';
+      }
+    }
+
+    const entryFile = workspaceEntryFor(runtime);
+    if (Object.keys(files).length === 0) files = { [entryFile]: '' };
+    if (!Object.prototype.hasOwnProperty.call(files, entryFile)) files[entryFile] = '';
 
     res.json({
       env_vars: envVars,
-      code,
-      file,
+      runtime,
+      files,
+      entry_file: entryFile,
+      code: files[entryFile] || '',
+      file: entryFile,
       source,
       github_repo_url: bot.github_repo_url || null
     });
@@ -987,6 +1132,31 @@ app.put('/bots/:id/config', auth, async (req, res) => {
     const assignments = [];
     const values = [];
 
+    let runtime = normalizeRuntime(bot.runtime);
+    if (data.runtime !== undefined) {
+      runtime = normalizeRuntime(data.runtime);
+      values.push(runtime);
+      assignments.push(`runtime = $${values.length}`);
+    }
+
+    let files = null;
+    if (data.files !== undefined || data.bot_files !== undefined) {
+      files = normalizeBotFiles(data.files ?? data.bot_files);
+    } else if (data.code !== undefined) {
+      files = normalizeBotFiles(bot.bot_files);
+      files[workspaceEntryFor(runtime)] = data.code;
+    }
+
+    if (files !== null) {
+      const entryFile = workspaceEntryFor(runtime);
+      if (!Object.prototype.hasOwnProperty.call(files, entryFile)) files[entryFile] = '';
+      values.push(files[entryFile] || null);
+      const codeIndex = values.length;
+      values.push(JSON.stringify(files));
+      const filesIndex = values.length;
+      assignments.push(`custom_code = $${codeIndex}`, `bot_files = $${filesIndex}::jsonb`);
+    }
+
     if (data.env_vars !== undefined) {
       const envVars = {};
       for (const [key, value] of Object.entries(data.env_vars)) {
@@ -995,11 +1165,6 @@ app.put('/bots/:id/config', auth, async (req, res) => {
       }
       values.push(Object.keys(envVars).length > 0 ? encrypt(JSON.stringify(envVars)) : null);
       assignments.push(`encrypted_env_vars = $${values.length}`);
-    }
-
-    if (data.code !== undefined) {
-      values.push(data.code);
-      assignments.push(`custom_code = $${values.length}`);
     }
 
     if (assignments.length === 0) {
@@ -1061,6 +1226,8 @@ const start = async () => {
   try {
     await pool.query('ALTER TABLE bots ADD COLUMN IF NOT EXISTS encrypted_env_vars TEXT');
     await pool.query('ALTER TABLE bots ADD COLUMN IF NOT EXISTS custom_code TEXT');
+    await pool.query("ALTER TABLE bots ADD COLUMN IF NOT EXISTS runtime TEXT DEFAULT 'nodejs'");
+    await pool.query("ALTER TABLE bots ADD COLUMN IF NOT EXISTS bot_files JSONB DEFAULT '{}'::jsonb");
   } catch (err) {
     console.error('Failed to ensure bot config columns:', err.message);
   }

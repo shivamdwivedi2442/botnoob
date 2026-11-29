@@ -36,6 +36,8 @@ CREATE TABLE bots (
     encrypted_bot_token TEXT NOT NULL,
     encrypted_env_vars TEXT,
     custom_code TEXT,
+    runtime TEXT DEFAULT 'nodejs',
+    bot_files JSONB DEFAULT '{}'::jsonb,
     status bot_status DEFAULT 'active',
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()

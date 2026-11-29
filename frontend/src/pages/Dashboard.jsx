@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Plus, Github, MessageSquare, Globe, Eye, EyeOff, Cpu, RotateCw, Trash2,
   Terminal, Code2, X, Copy, KeyRound, Loader2, AlertCircle, Crown, LifeBuoy,
-  Send, FileKey, Save, RefreshCw, ShieldCheck, Bell, AlertTriangle
+  Send, FileKey, Save, RefreshCw, ShieldCheck, Bell, AlertTriangle, Download, UserX
 } from 'lucide-react';
 import api from '../services/api';
 import Toast from '../components/Toast';
@@ -55,7 +55,7 @@ const Dashboard = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user, checkUser } = useAuth();
+  const { user, checkUser, logout } = useAuth();
 
   const [bots, setBots] = useState([]);
   const [slots, setSlots] = useState({ used: 0, limit: 10 });
@@ -91,9 +91,14 @@ const Dashboard = () => {
   const [replyText, setReplyText] = useState('');
   const [replying, setReplying] = useState(false);
 
+  const [isPrivacyOpen, setIsPrivacyOpen] = useState(false);
+  const [privacyBusy, setPrivacyBusy] = useState('');
+  const [deleteConfirm, setDeleteConfirm] = useState('');
+
   const [codeBot, setCodeBot] = useState(null);
-  const [codeFile, setCodeFile] = useState('bot.js');
-  const [codeValue, setCodeValue] = useState('');
+  const [codeRuntime, setCodeRuntime] = useState('nodejs');
+  const [codeFiles, setCodeFiles] = useState({});
+  const [activeFile, setActiveFile] = useState('');
   const [codeLoading, setCodeLoading] = useState(false);
   const [codeSaving, setCodeSaving] = useState(false);
 
@@ -478,15 +483,162 @@ const Dashboard = () => {
     }
   };
 
+  const exportMyData = async () => {
+    setPrivacyBusy('export');
+    try {
+      const res = await api.get('/user/export-data', { responseType: 'blob' });
+      const url = URL.createObjectURL(new Blob([res.data], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `botnoob-data-export-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      showToast('Your data export has been downloaded.', 'success');
+    } catch (err) {
+      showToast(errorMessage(err, 'Failed to export your data.'));
+    } finally {
+      setPrivacyBusy('');
+    }
+  };
+
+  const withdrawConsent = async () => {
+    if (!window.confirm('Withdraw consent? Botnoob will stop future processing. We recommend deleting your account afterwards.')) return;
+    setPrivacyBusy('withdraw');
+    try {
+      await api.post('/user/consent/withdraw');
+      showToast('Consent withdrawn.', 'success');
+    } catch (err) {
+      showToast(errorMessage(err, 'Failed to withdraw consent.'));
+    } finally {
+      setPrivacyBusy('');
+    }
+  };
+
+  const deleteMyAccount = async () => {
+    if (deleteConfirm !== 'DELETE') {
+      showToast('Type DELETE exactly to confirm.', 'error');
+      return;
+    }
+    setPrivacyBusy('delete');
+    try {
+      await api.delete('/user/account', { data: { confirm: 'DELETE' } });
+      setDeleteConfirm('');
+      setIsPrivacyOpen(false);
+      showToast('Your account and personal data have been deleted.', 'success');
+      await logout();
+      navigate('/');
+    } catch (err) {
+      showToast(errorMessage(err, 'Failed to delete your account.'));
+    } finally {
+      setPrivacyBusy('');
+    }
+  };
+
+  const starterTemplates = {
+    nodejs: {
+      'bot.js': `// Modular Node.js Bot (bot.js)
+const { Telegraf } = require('telegraf');
+const bot = new Telegraf(process.env.BOT_TOKEN);
+
+// Import modular handlers
+const handlers = {
+  admin: require('./handlers/admin'),
+  redeem: require('./handlers/redeem'),
+  buy: require('./handlers/buy'),
+  profile: require('./handlers/profile'),
+  wallet: require('./handlers/wallet'),
+  support: require('./handlers/support')
+};
+
+bot.start((ctx) => {
+  ctx.reply('Welcome! Select an option:', {
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: '👤 Profile', callback_data: 'profile' }, { text: '💰 Wallet', callback_data: 'wallet' }],
+        [{ text: '🛒 Buy', callback_data: 'buy' }, { text: '🎁 Redeem', callback_data: 'redeem' }],
+        [{ text: '🛠 Support', callback_data: 'support' }, { text: '👑 Admin', callback_data: 'admin' }]
+      ]
+    }
+  });
+});
+
+bot.action('admin', handlers.admin.handle);
+bot.action('redeem', handlers.redeem.handle);
+bot.action('buy', handlers.buy.handle);
+bot.action('profile', handlers.profile.handle);
+bot.action('wallet', handlers.wallet.handle);
+bot.action('support', handlers.support.handle);
+
+bot.launch().then(() => console.log('Bot is live!'));`,
+      'handlers/admin.js': "module.exports = { handle: (ctx) => ctx.answerCbQuery('Admin panel (Restricted)').then(() => ctx.reply('Admin actions available here.')) };",
+      'handlers/redeem.js': "module.exports = { handle: (ctx) => ctx.answerCbQuery().then(() => ctx.reply('Enter your redeem code:')) };",
+      'handlers/buy.js': "module.exports = { handle: (ctx) => ctx.answerCbQuery().then(() => ctx.reply('Available products listed here.')) };",
+      'handlers/profile.js': "module.exports = { handle: (ctx) => ctx.answerCbQuery().then(() => ctx.reply('User profile details...')) };",
+      'handlers/wallet.js': "module.exports = { handle: (ctx) => ctx.answerCbQuery().then(() => ctx.reply('Your wallet balance: $0.00')) };",
+      'handlers/support.js': "module.exports = { handle: (ctx) => ctx.answerCbQuery().then(() => ctx.reply('Contact support at @BotnoobSupport')) };",
+      'package.json': '{\n  "dependencies": {\n    "telegraf": "^4.16.3"\n  }\n}'
+    },
+    python: {
+      'bot.py': `# Modular Python Bot (bot.py)
+import os
+import telebot
+from telebot import types
+from handlers import admin, redeem, buy, profile, wallet, support
+
+bot = telebot.TeleBot(os.getenv('BOT_TOKEN'))
+
+@bot.message_handler(commands=['start'])
+def start(message):
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("👤 Profile", callback_data="profile"),
+        types.InlineKeyboardButton("💰 Wallet", callback_data="wallet"),
+        types.InlineKeyboardButton("🛒 Buy", callback_data="buy"),
+        types.InlineKeyboardButton("🎁 Redeem", callback_data="redeem"),
+        types.InlineKeyboardButton("🛠 Support", callback_data="support"),
+        types.InlineKeyboardButton("👑 Admin", callback_data="admin")
+    )
+    bot.reply_to(message, "Welcome! Select an option:", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: True)
+def callback_query(call):
+    if call.data == "admin": admin.handle(bot, call)
+    elif call.data == "redeem": redeem.handle(bot, call)
+    elif call.data == "buy": buy.handle(bot, call)
+    elif call.data == "profile": profile.handle(bot, call)
+    elif call.data == "wallet": wallet.handle(bot, call)
+    elif call.data == "support": support.handle(bot, call)
+
+bot.infinity_polling()`,
+      'handlers/admin.py': "def handle(bot, call): bot.answer_callback_query(call.id, 'Admin panel (Restricted)'); bot.send_message(call.message.chat.id, 'Admin actions available here.')",
+      'handlers/redeem.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'Enter your redeem code:')",
+      'handlers/buy.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'Available products listed here.')",
+      'handlers/profile.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'User profile details...')",
+      'handlers/wallet.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'Your wallet balance: $0.00')",
+      'handlers/support.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'Contact support at @BotnoobSupport')",
+      'requirements.txt': 'pyTelegramBotAPI==4.25.0'
+    }
+  };
+
   const openCodeEditor = async (bot) => {
     if (bot.github_repo_url) return;
     setCodeBot(bot);
     setCodeLoading(true);
-    setCodeValue('');
+    setCodeFiles({});
     try {
       const res = await api.get(`/bots/${bot.id}/config`);
-      setCodeValue(res.data.code || '');
-      setCodeFile(res.data.file || 'bot.js');
+      const files = res.data.files || res.data.bot_files || {};
+      const runtime = res.data.runtime || 'nodejs';
+      const entry = runtime === 'python' ? 'bot.py' : 'bot.js';
+      
+      if (!files[entry] && res.data.code) files[entry] = res.data.code;
+      if (!files[entry]) files[entry] = '';
+      
+      setCodeFiles(files);
+      setCodeRuntime(runtime);
+      setActiveFile(entry);
     } catch (err) {
       showToast(errorMessage(err, 'Failed to load bot code.'));
       setCodeBot(null);
@@ -495,14 +647,58 @@ const Dashboard = () => {
     }
   };
 
+  const loadModularStarter = () => {
+    if (!window.confirm(`Replace all files with the modular ${codeRuntime === 'python' ? 'Python' : 'Node.js'} starter? This cannot be undone.`)) return;
+    setCodeFiles({ ...starterTemplates[codeRuntime] });
+    setActiveFile(codeRuntime === 'python' ? 'bot.py' : 'bot.js');
+  };
+
+  const addFile = () => {
+    const name = window.prompt('Enter file path (e.g. handlers/tools.js):');
+    if (!name) return;
+    const clean = name.trim().replace(/^[\\\/]+/, '');
+    if (!clean) return;
+    if (codeFiles[clean] !== undefined) return showToast('File already exists.');
+    setCodeFiles({ ...codeFiles, [clean]: '' });
+    setActiveFile(clean);
+  };
+
+  const renameFile = (oldName) => {
+    const entry = codeRuntime === 'python' ? 'bot.py' : 'bot.js';
+    if (oldName === entry) return showToast('Cannot rename the entry file.');
+    const newName = window.prompt('Enter new file path:', oldName);
+    if (!newName || newName === oldName) return;
+    const clean = newName.trim().replace(/^[\\\/]+/, '');
+    if (!clean) return;
+    if (codeFiles[clean] !== undefined) return showToast('Target path already exists.');
+    const next = { ...codeFiles };
+    next[clean] = next[oldName];
+    delete next[oldName];
+    setCodeFiles(next);
+    if (activeFile === oldName) setActiveFile(clean);
+  };
+
+  const deleteFile = (name) => {
+    const entry = codeRuntime === 'python' ? 'bot.py' : 'bot.js';
+    if (name === entry) return showToast('Cannot delete the entry file.');
+    if (!window.confirm(`Delete ${name}?`)) return;
+    const next = { ...codeFiles };
+    delete next[name];
+    setCodeFiles(next);
+    if (activeFile === name) setActiveFile(entry);
+  };
+
   const saveCode = async () => {
     if (!codeBot) return;
     setCodeSaving(true);
     try {
-      await api.put(`/bots/${codeBot.id}/config`, { code: codeValue });
-      showToast('bot.js saved. Restart the bot to apply changes.', 'success');
+      await api.put(`/bots/${codeBot.id}/config`, { 
+        bot_files: codeFiles,
+        runtime: codeRuntime 
+      });
+      showToast('Workspace saved. Restart the bot to apply changes.', 'success');
     } catch (err) {
-      showToast(errorMessage(err, 'Failed to save bot code.'));
+      showToast(errorMessage(err, 'Failed to save bot workspace.'));
     } finally {
       setCodeSaving(false);
     }
@@ -685,6 +881,9 @@ const Dashboard = () => {
 
           <button onClick={() => setIsByokModalOpen(true)} className="px-4 py-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs font-bold text-zinc-300 hover:border-cyan-500/50 transition-all flex items-center gap-2">
             <Cpu size={14} /> BYOK & MCP
+          </button>
+          <button onClick={() => setIsPrivacyOpen(true)} className="px-4 py-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs font-bold text-zinc-300 hover:border-emerald-500/50 transition-all flex items-center gap-2">
+            <ShieldCheck size={14} /> Privacy &amp; Data
           </button>
           <button onClick={() => openDeploy()} disabled={slots.used >= slots.limit} className="px-6 py-2 bg-cyan-500 hover:bg-cyan-400 disabled:bg-zinc-800 disabled:text-zinc-500 text-obsidian rounded-xl text-sm font-bold transition-all flex items-center gap-2">
             <Plus size={18} /> New Bot
@@ -1073,6 +1272,60 @@ const Dashboard = () => {
 
               <div className="mt-6 flex items-center gap-2 text-[10px] text-zinc-500">
                 <AlertCircle size={13} className="text-amber-500 shrink-0" /> Keys are encrypted at rest and never shown in full.
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Privacy & Data modal */}
+      <AnimatePresence>
+        {isPrivacyOpen && (
+          <div className={`${modalShell} z-[125]`}>
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setIsPrivacyOpen(false)} className="absolute inset-0 bg-obsidian/85 backdrop-blur-sm"></motion.div>
+            <motion.div initial={{ opacity: 0, scale: 0.96 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.96 }} className={`${modalCard} max-w-2xl max-h-[90vh] p-5 sm:p-8 overflow-y-auto custom-scrollbar`}>
+              <div className="flex items-start justify-between gap-4 mb-5">
+                <div>
+                  <h2 className="text-xl sm:text-2xl font-bold flex items-center gap-2"><ShieldCheck className="text-emerald-400" /> Privacy &amp; Data</h2>
+                  <p className="text-xs text-zinc-500 mt-1">Exercise your rights under the DPDP Act, 2023.</p>
+                </div>
+                <button onClick={() => setIsPrivacyOpen(false)} className="text-zinc-500 hover:text-white"><X size={18} /></button>
+              </div>
+
+              <div className="space-y-4">
+                <div className="rounded-2xl border border-zinc-800 bg-obsidian/60 p-4">
+                  <h3 className="text-sm font-bold mb-1 flex items-center gap-2"><Download size={15} className="text-cyan-400" /> Export my data</h3>
+                  <p className="text-[11px] text-zinc-500 mb-3">Download a JSON copy of your account, bots, support tickets, payment and consent records. Encrypted secrets are excluded.</p>
+                  <button onClick={exportMyData} disabled={privacyBusy === 'export'} className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-obsidian text-xs font-bold transition-all flex items-center gap-2">
+                    {privacyBusy === 'export' ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Download My Data
+                  </button>
+                </div>
+
+                <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-4">
+                  <h3 className="text-sm font-bold mb-1 flex items-center gap-2"><AlertCircle size={15} className="text-amber-400" /> Withdraw consent</h3>
+                  <p className="text-[11px] text-zinc-500 mb-3">Stop future processing for the purposes you consented to. Botnoob cannot operate an account without consent, so deletion is recommended.</p>
+                  <button onClick={withdrawConsent} disabled={privacyBusy === 'withdraw'} className="px-4 py-2 rounded-xl border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 disabled:opacity-50 text-xs font-bold transition-colors flex items-center gap-2">
+                    {privacyBusy === 'withdraw' ? <Loader2 size={14} className="animate-spin" /> : <AlertCircle size={14} />} Withdraw consent
+                  </button>
+                </div>
+
+                <div className="rounded-2xl border border-red-500/25 bg-red-500/5 p-4">
+                  <h3 className="text-sm font-bold mb-1 flex items-center gap-2"><UserX size={15} className="text-red-400" /> Delete My Account & Data</h3>
+                  <p className="text-[11px] text-zinc-500 mb-3">This permanently deletes your account, bots, AI keys, tickets and consent records. Payment records required by tax law are retained without your account identifiers.</p>
+                  <label className="block text-[10px] font-bold uppercase tracking-widest text-zinc-500 mb-2">Type DELETE to confirm</label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)} placeholder="DELETE" className="flex-grow bg-obsidian border border-zinc-800 rounded-xl px-3 py-2 text-xs font-mono outline-none focus:border-red-500" />
+                    <button onClick={deleteMyAccount} disabled={privacyBusy === 'delete' || deleteConfirm !== 'DELETE'} className="px-4 py-2 rounded-xl bg-red-500 hover:bg-red-400 disabled:opacity-40 text-white text-xs font-bold transition-colors flex items-center justify-center gap-2">
+                      {privacyBusy === 'delete' ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />} Delete My Account & Data
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-6 flex flex-wrap gap-4 text-[11px] text-zinc-500">
+                <Link to="/privacy" target="_blank" className="hover:text-cyan-400 underline">Privacy Policy</Link>
+                <Link to="/terms" target="_blank" className="hover:text-cyan-400 underline">Terms of Service</Link>
+                <Link to="/grievance" target="_blank" className="hover:text-cyan-400 underline">Grievance Redressal</Link>
               </div>
             </motion.div>
           </div>

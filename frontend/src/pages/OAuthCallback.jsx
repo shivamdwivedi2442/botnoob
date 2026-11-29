@@ -6,6 +6,16 @@ import api from '../services/api';
 import Toast from '../components/Toast';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
+import { CONSENT_STORAGE_KEY, CONSENT_VERSION } from '../lib/consent';
+
+const readPendingConsent = () => {
+  try {
+    const raw = sessionStorage.getItem(CONSENT_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
 
 const OAuthCallback = () => {
   const [error, setError] = useState('');
@@ -25,10 +35,21 @@ const OAuthCallback = () => {
     const exchangeSession = async (session) => {
       if (!active || !session?.access_token) return;
       try {
+        const pendingConsent = readPendingConsent();
+        const consentPayload = pendingConsent
+          ? {
+              consent_accepted: pendingConsent.consent_accepted === true,
+              age_confirmed: pendingConsent.age_confirmed === true,
+              consent_version: pendingConsent.consent_version || CONSENT_VERSION,
+            }
+          : {};
+
         const res = await api.post('/auth/oauth-exchange', {
           access_token: session.access_token,
+          ...consentPayload,
         });
         if (!active) return;
+        sessionStorage.removeItem(CONSENT_STORAGE_KEY);
         login(res.data.user);
         navigate('/dashboard', { replace: true });
       } catch (err) {

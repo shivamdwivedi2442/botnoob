@@ -5,9 +5,9 @@ import { Github, Mail, Eye, EyeOff, AlertCircle, ArrowRight, ShieldCheck } from 
 import { Turnstile } from '@marsidev/react-turnstile';
 import api from '../services/api';
 import Toast from '../components/Toast';
-import LegalModal from '../components/LegalModal';
 import { supabase, isSupabaseConfigured, startOAuth } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
+import { CONSENT_STORAGE_KEY, buildConsentPayload } from '../lib/consent';
 
 const turnstileSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY || '1x00000000000000000000AA';
 
@@ -25,10 +25,12 @@ const Signup = () => {
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [resending, setResending] = useState(false);
-  const [legalDoc, setLegalDoc] = useState(null);
+  const [consentAccepted, setConsentAccepted] = useState(false);
+  const [ageConfirmed, setAgeConfirmed] = useState(false);
 
   const navigate = useNavigate();
   const { login } = useAuth();
+  const consentReady = consentAccepted && ageConfirmed;
 
   useEffect(() => {
     if (resendCooldown <= 0) return undefined;
@@ -43,7 +45,15 @@ const Signup = () => {
 
   const handleOAuth = async (provider) => {
     setError('');
+    if (!consentReady) {
+      showToast('Please accept the Privacy Notice and confirm you are 18 or older first.');
+      return;
+    }
     try {
+      sessionStorage.setItem(
+        CONSENT_STORAGE_KEY,
+        JSON.stringify({ ...buildConsentPayload(), accepted_at: new Date().toISOString() })
+      );
       await startOAuth(provider, `${window.location.origin}/auth/callback`);
     } catch (err) {
       showToast(err.message || 'Social sign-in is unavailable right now.');
@@ -52,8 +62,12 @@ const Signup = () => {
 
   const handleCheckUser = async (e) => {
     e.preventDefault();
-    setLoading(true);
     setError('');
+    if (!consentReady) {
+      setError('Please accept the Privacy Notice and confirm you are 18 or older to continue.');
+      return;
+    }
+    setLoading(true);
     try {
       const res = await api.post('/auth/check-user', { email: email.trim().toLowerCase() });
       if (res.data.exists) {
@@ -71,8 +85,12 @@ const Signup = () => {
 
   const handleSignup = async (e) => {
     e.preventDefault();
-    setLoading(true);
     setError('');
+    if (!consentReady) {
+      setError('Please accept the Privacy Notice and confirm you are 18 or older to continue.');
+      return;
+    }
+    setLoading(true);
     try {
       if (!isSupabaseConfigured || !supabase) {
         throw new Error('Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.');
@@ -141,7 +159,9 @@ const Signup = () => {
         session_token: data.session.access_token,
         turnstile_token: turnstileToken,
         password,
+        ...buildConsentPayload(),
       });
+      sessionStorage.removeItem(CONSENT_STORAGE_KEY);
       login(res.data.user);
       navigate('/dashboard');
     } catch (err) {
@@ -224,6 +244,44 @@ const Signup = () => {
 
                 <Turnstile siteKey={turnstileSiteKey} onSuccess={setTurnstileToken} className="flex justify-center" />
 
+                <div className="rounded-2xl border border-cyan-500/20 bg-cyan-500/5 p-4 sm:p-5 text-left">
+                  <h3 className="text-sm font-bold text-cyan-300 mb-2">Privacy &amp; Data Consent Notice</h3>
+                  <p className="text-[11px] leading-relaxed text-zinc-400 mb-3">
+                    We collect your email, login info, and security logs to run your account. If you buy a plan, we also keep payment records. Your bot settings are stored safely with encryption. We use this data only to provide Botnoob services and follow the law. We never sell your data.
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-zinc-400 mb-4">
+                    You can download or delete your data anytime from your Dashboard. Read our{' '}
+                    <Link to="/privacy" target="_blank" className="text-cyan-400 underline">Privacy Policy</Link> and{' '}
+                    <Link to="/grievance" target="_blank" className="text-cyan-400 underline">Grievance Policy</Link>.
+                  </p>
+                  <div className="space-y-3">
+                    <label className="flex items-start gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        required
+                        checked={consentAccepted}
+                        onChange={(e) => setConsentAccepted(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-cyan-500"
+                      />
+                      <span className="text-[11px] leading-relaxed text-zinc-300">
+                        I give my explicit consent to Botnoob to process my personal data as described in the Privacy Policy.
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        required
+                        checked={ageConfirmed}
+                        onChange={(e) => setAgeConfirmed(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-cyan-500"
+                      />
+                      <span className="text-[11px] leading-relaxed text-zinc-300">
+                        I confirm that I am 18 years of age or older.
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
                 <button 
                   type="submit" 
                   disabled={loading}
@@ -234,7 +292,10 @@ const Signup = () => {
               </form>
 
               <p className="mt-8 text-center text-xs text-zinc-500">
-                By signing up, you agree to our <button type="button" onClick={() => setLegalDoc('terms')} className="text-zinc-300 underline">Terms of Service</button> and <button type="button" onClick={() => setLegalDoc('privacy')} className="text-zinc-300 underline">Privacy Policy</button>.
+                By creating an account you agree to our{' '}
+                <Link to="/terms" target="_blank" className="text-zinc-300 underline">Terms of Service</Link>,{' '}
+                <Link to="/privacy" target="_blank" className="text-zinc-300 underline">Privacy Policy</Link>, and{' '}
+                <Link to="/grievance" target="_blank" className="text-zinc-300 underline">Grievance Policy</Link>.
               </p>
             </motion.div>
           )}
@@ -359,7 +420,6 @@ const Signup = () => {
           )}
         </AnimatePresence>
       </div>
-      <LegalModal doc={legalDoc} onClose={() => setLegalDoc(null)} />
     </div>
   );
 };

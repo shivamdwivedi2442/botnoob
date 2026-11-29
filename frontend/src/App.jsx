@@ -23,6 +23,9 @@ const Docs = lazy(() => import('./pages/Docs'));
 const Blog = lazy(() => import('./pages/Blog'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const SuperAdmin = lazy(() => import('./pages/SuperAdmin'));
+const Privacy = lazy(() => import('./pages/Privacy'));
+const Terms = lazy(() => import('./pages/Terms'));
+const Grievance = lazy(() => import('./pages/Grievance'));
 
 const LoadingFallback = () => (
   <div className="flex items-center justify-center min-h-[60vh]">
@@ -48,6 +51,9 @@ function App() {
                 <Route path="/pricing" element={<><MetaTags /><Pricing /></>} />
                 <Route path="/docs" element={<><MetaTags /><Docs /></>} />
                 <Route path="/blog" element={<><MetaTags /><Blog /></>} />
+                <Route path="/privacy" element={<><MetaTags /><Privacy /></>} />
+                <Route path="/terms" element={<><MetaTags /><Terms /></>} />
+                <Route path="/grievance" element={<><MetaTags /><Grievance /></>} />
                 <Route path="/auth/callback" element={<><MetaTags noIndex /><OAuthCallback /></>} />
                 <Route path="/reset-password" element={<><MetaTags noIndex /><ResetPassword /></>} />
 
