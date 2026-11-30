@@ -729,7 +729,7 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
 
   let child;
 
-  if (runtime === 'python') {
+  if (runtime === 'python' && !repoUrl) {
     const workspaceDir = path.join(REPO_ROOT, botId);
     child = spawn('python3', ['-u', entryFile], {
       cwd: workspaceDir,
