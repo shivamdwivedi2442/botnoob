@@ -336,19 +336,26 @@ const Dashboard = () => {
     e.preventDefault();
     setBusy('deploy');
     try {
-      const githubRepoUrl = newBot.github_repo_url.trim();
-      const payload = {
-        name: newBot.name,
-        platform: newBot.platform,
-        runtime: newBot.runtime || 'nodejs',
-        bot_token: newBot.bot_token,
-        github_repo_url: githubRepoUrl,
-        env_vars: newBot.env_vars
-      };
-      if (!githubRepoUrl) {
-        payload.code = newBot.code || undefined;
+      const repoUrl = newBot.github_repo_url.trim();
+      let res;
+      if (!repoUrl) {
+        res = await api.post('/bots', {
+          name: newBot.name,
+          platform: newBot.platform,
+          runtime: newBot.runtime || 'nodejs',
+          token: newBot.bot_token
+        }, { timeout: 120000 });
+      } else {
+        const payload = {
+          name: newBot.name,
+          platform: newBot.platform,
+          runtime: newBot.runtime || 'nodejs',
+          bot_token: newBot.bot_token,
+          github_repo_url: repoUrl,
+          env_vars: newBot.env_vars
+        };
+        res = await api.post('/bots/deploy', payload, { timeout: 120000 });
       }
-      const res = await api.post('/bots/deploy', payload, { timeout: 120000 });
       showToast(`"${res.data.bot?.name || newBot.name}" is live.`, 'success');
       setIsCreateOpen(false);
       setNewBot(emptyBot);
@@ -772,10 +779,14 @@ if __name__ == '__main__':
     if (!codeBot) return;
     setCodeSaving(true);
     try {
-      await api.put(`/bots/${codeBot.id}/config`, { 
-        bot_files: codeFiles,
-        runtime: codeRuntime 
+      const entryFile = codeRuntime === 'python' ? 'bot.py' : 'bot.js';
+      const customCode = codeFiles[entryFile] || '';
+      await api.put(`/bots/${codeBot.id}`, {
+        custom_code: customCode,
+        bot_files: { [entryFile]: customCode },
+        runtime: codeRuntime
       });
+      await loadBots();
       showToast('Workspace saved. Restart the bot to apply changes.', 'success');
     } catch (err) {
       showToast(errorMessage(err, 'Failed to save bot workspace.'));

@@ -592,9 +592,9 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
   const envFileContents = buildBotEnvFile(customEnv, token, bot.platform);
 
   if (hasWorkspace) {
-    const { root: wsDir, written } = syncBotWorkspace(botId, botFiles, runtime);
+    const { written } = syncBotWorkspace(botId, botFiles, runtime);
     appendLog(botId, `Synced ${written.length} workspace file(s) for ${runtime} runtime.`);
-    if (!fs.existsSync(path.join(wsDir, 'package.json'))) {
+    if (runtime === 'nodejs') {
       await ensureNodeModules(botId);
     }
     try {
@@ -864,6 +864,7 @@ const configSchema = z.object({
   env_vars: envRecordSchema.optional(),
   runtime: runtimeSchema.optional(),
   code: z.string().max(400000).optional(),
+  custom_code: z.string().max(400000).optional(),
   files: botFilesSchema.optional(),
   bot_files: botFilesSchema.optional()
 });
@@ -909,7 +910,8 @@ app.get('/bots', auth, async (req, res) => {
 
 const deployBot = async (req, res) => {
   try {
-    const data = deploySchema.parse(req.body);
+    const botToken = req.body.bot_token || req.body.token;
+    const data = deploySchema.parse({ ...req.body, bot_token: botToken });
     const planState = await resolveRequestPlan(req.user);
     const slots = await getSlotInfo(req.user.id, planState.plan, planState.max_bots);
 
@@ -924,12 +926,12 @@ const deployBot = async (req, res) => {
 
     let identity;
     try {
-      identity = await validateBotToken(data.platform, data.bot_token);
+      identity = await validateBotToken(data.platform, botToken);
     } catch (err) {
       return res.status(400).json({ error: err.message || 'Invalid bot token' });
     }
 
-    const encryptedToken = encrypt(data.bot_token);
+    const encryptedToken = encrypt(botToken);
     const envVars = {};
     if (Array.isArray(data.env_vars)) {
       for (const name of data.env_vars) envVars[name] = '';
@@ -940,7 +942,7 @@ const deployBot = async (req, res) => {
     }
     const encryptedEnvVars = Object.keys(envVars).length > 0 ? encrypt(JSON.stringify(envVars)) : null;
 
-    const runtime = normalizeRuntime(data.runtime);
+    const runtime = req.body.runtime === 'python' ? 'python' : 'nodejs';
     const entryFile = workspaceEntryFor(runtime);
     let files = normalizeBotFiles(data.files || data.bot_files || {});
     if (Object.keys(files).length === 0 && typeof data.code === 'string' && data.code.trim()) {
@@ -982,7 +984,7 @@ const deployBot = async (req, res) => {
       bot: safeBot(bot, {
         status: 'active',
         is_owner: true,
-        token_hint: maskToken(data.bot_token),
+        token_hint: maskToken(botToken),
         username: identity.username || null
       }),
       slots: updatedSlots
@@ -1170,7 +1172,7 @@ app.get('/bots/:id/config', auth, async (req, res) => {
   }
 });
 
-app.put('/bots/:id/config', auth, async (req, res) => {
+const saveBotConfig = async (req, res) => {
   if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Bot not found' });
   try {
     const bot = await getBotForUser(req.params.id, req.user.id);
@@ -1190,9 +1192,9 @@ app.put('/bots/:id/config', auth, async (req, res) => {
     let files = null;
     if (data.files !== undefined || data.bot_files !== undefined) {
       files = normalizeBotFiles(data.files ?? data.bot_files);
-    } else if (data.code !== undefined) {
+    } else if (data.code !== undefined || data.custom_code !== undefined) {
       files = normalizeBotFiles(bot.bot_files);
-      files[workspaceEntryFor(runtime)] = data.code;
+      files[workspaceEntryFor(runtime)] = data.code !== undefined ? data.code : data.custom_code;
     }
 
     if (files !== null) {
@@ -1233,7 +1235,9 @@ app.put('/bots/:id/config', auth, async (req, res) => {
     console.error('Failed to save bot configuration:', err.message);
     res.status(500).json({ error: 'Failed to save bot configuration' });
   }
-});
+};
+
+app.put(['/bots/:id', '/bots/:id/config'], auth, saveBotConfig);
 
 app.post('/bots/:id/collaborators', auth, async (req, res) => {
   if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Bot not found' });
