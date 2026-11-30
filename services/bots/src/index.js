@@ -22,6 +22,22 @@ const SCRIPT_FILES = ['index.js', 'bot.js'];
 const ENTRY_FILES = { nodejs: 'bot.js', python: 'bot.py' };
 const LOG_LIMIT = 500;
 const PLAN_LIMITS = { free_byok: 10, byok_pro: 25, botnoob_ultra: 100 };
+const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]{0,63}$/i;
+const ENV_MAX_VARIABLES = 50;
+const BLOCKED_ENV_KEYS = new Set(['__proto__', 'prototype', 'constructor', 'PATH', 'LD_PRELOAD', 'NODE_OPTIONS', 'PYTHONPATH']);
+
+const envKeySchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(ENV_KEY_PATTERN, 'Use letters, numbers, and underscores; start with a letter or underscore')
+  .refine((key) => !BLOCKED_ENV_KEYS.has(key), 'Reserved environment variable name');
+const envRecordSchema = z
+  .record(envKeySchema, z.string().max(8000))
+  .refine((vars) => Object.keys(vars).length <= ENV_MAX_VARIABLES, {
+    message: `Maximum ${ENV_MAX_VARIABLES} environment variables allowed`
+  });
 
 const runningBots = new Map();
 const logBuffers = new Map();
@@ -834,25 +850,8 @@ const deploySchema = z.object({
   bot_files: botFilesSchema.optional(),
   env_vars: z
     .union([
-      z.record(
-        z
-          .string()
-          .trim()
-          .min(1)
-          .max(128)
-          .regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
-        z.string().max(8000)
-      ),
-      z
-        .array(
-          z
-            .string()
-            .trim()
-            .min(1)
-            .max(128)
-            .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
-        )
-        .max(30)
+      envRecordSchema,
+      z.array(envKeySchema).max(ENV_MAX_VARIABLES)
     ])
     .optional()
 });
@@ -862,17 +861,7 @@ const shareSchema = z.object({
 });
 
 const configSchema = z.object({
-  env_vars: z
-    .record(
-      z
-        .string()
-        .trim()
-        .min(1)
-        .max(128)
-        .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use letters, numbers, and underscores; start with a letter or underscore'),
-      z.string().max(8000)
-    )
-    .optional(),
+  env_vars: envRecordSchema.optional(),
   runtime: runtimeSchema.optional(),
   code: z.string().max(400000).optional(),
   files: botFilesSchema.optional(),

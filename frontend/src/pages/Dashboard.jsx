@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   Plus, Github, MessageSquare, Globe, Eye, EyeOff, Cpu, RotateCw, Trash2,
   Terminal, Code2, X, Copy, KeyRound, Loader2, AlertCircle, Crown, LifeBuoy,
-  Send, FileKey, Save, RefreshCw, ShieldCheck, Bell, AlertTriangle, Download, UserX
+  Send, FileKey, Save, RefreshCw, ShieldCheck, Bell, AlertTriangle, Download, UserX, Upload
 } from 'lucide-react';
 import api from '../services/api';
 import Toast from '../components/Toast';
@@ -48,6 +48,33 @@ const createEnvRow = (key = '', value = '') => ({
   value,
   reveal: false
 });
+
+const ENV_FILE_MAX_BYTES = 32 * 1024;
+const ENV_MAX_VARIABLES = 50;
+const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]{0,63}$/i;
+const BLOCKED_ENV_KEYS = new Set(['__proto__', 'prototype', 'constructor', 'PATH', 'LD_PRELOAD', 'NODE_OPTIONS', 'PYTHONPATH']);
+
+const isAllowedEnvFilename = (name) =>
+  name === '.env' || /^\.env\..+$/i.test(name) || /\.txt$/i.test(name);
+
+const isTextEnvContent = (text) => !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(text);
+
+const parseEnvContent = (raw) => {
+  const entries = new Map();
+  for (const line of String(raw).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    if (!ENV_KEY_PATTERN.test(key) || BLOCKED_ENV_KEYS.has(key)) continue;
+    entries.set(key, trimmed.slice(eq + 1).replace(/[\r\n]+/g, ''));
+  }
+  if (entries.size > ENV_MAX_VARIABLES) {
+    throw new Error(`Too many variables: ${entries.size}. Maximum is ${ENV_MAX_VARIABLES}.`);
+  }
+  return Array.from(entries, ([key, value]) => ({ key, value }));
+};
 
 const modalShell = 'fixed inset-0 flex items-center justify-center p-4 sm:p-6';
 const modalCard = 'relative w-full frosted-card rounded-3xl shadow-2xl border-zinc-800 overflow-hidden flex flex-col';
@@ -107,6 +134,8 @@ const Dashboard = () => {
   const [envRows, setEnvRows] = useState([]);
   const [envLoading, setEnvLoading] = useState(false);
   const [envSaving, setEnvSaving] = useState(false);
+  const [envRawMode, setEnvRawMode] = useState(false);
+  const [envRawText, setEnvRawText] = useState('');
 
   const [logsBot, setLogsBot] = useState(null);
   const [logs, setLogs] = useState([]);
@@ -775,6 +804,70 @@ if __name__ == '__main__':
     setEnvRows((current) => current.map((row) => (row.id === id ? { ...row, ...patch } : row)));
   };
 
+  const applyParsedEnvRows = (parsed) => {
+    setEnvRows((current) => {
+      const byKey = new Map(current.map((row) => [row.key.trim(), row]));
+      const next = [...current];
+      for (const { key, value } of parsed) {
+        const existing = byKey.get(key);
+        if (existing) {
+          const index = next.findIndex((row) => row.id === existing.id);
+          if (index >= 0) next[index] = { ...existing, value };
+        } else {
+          const row = createEnvRow(key, value);
+          byKey.set(key, row);
+          next.push(row);
+        }
+      }
+      return next;
+    });
+  };
+
+  const importEnvText = (text) => {
+    if (!isTextEnvContent(text)) {
+      showToast('File rejected: binary or non-text content detected.', 'error');
+      return;
+    }
+    const parsed = parseEnvContent(text);
+    if (parsed.length === 0) {
+      showToast('No valid KEY=VALUE lines found.', 'error');
+      return;
+    }
+    applyParsedEnvRows(parsed);
+    showToast(`Imported ${parsed.length} environment variable(s).`, 'success');
+  };
+
+  const handleEnvFileUpload = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (file.size > ENV_FILE_MAX_BYTES) {
+      showToast('File too large. Maximum .env file size is 32 KB.', 'error');
+      return;
+    }
+    if (!isAllowedEnvFilename(file.name)) {
+      showToast('Unsupported file type. Upload a .env, .env.*, or .txt file.', 'error');
+      return;
+    }
+    try {
+      importEnvText(await file.text());
+    } catch (err) {
+      showToast(err.message || 'Failed to read .env file.', 'error');
+    }
+  };
+
+  const handleParseRawEnv = () => {
+    if (envRawText.length > ENV_FILE_MAX_BYTES) {
+      showToast('Pasted .env is too large. Maximum is 32 KB.', 'error');
+      return;
+    }
+    try {
+      importEnvText(envRawText);
+    } catch (err) {
+      showToast(err.message || 'Failed to parse .env content.', 'error');
+    }
+  };
+
   const saveEnvVars = async () => {
     if (!envBot) return;
     const envVars = {};
@@ -1218,6 +1311,25 @@ if __name__ == '__main__':
                 <button onClick={() => setEnvBot(null)} className="text-zinc-500 hover:text-white"><X size={18} /></button>
               </div>
               <p className="text-[11px] text-zinc-500 mb-5">Values are encrypted at rest. GitHub imports should add their .env values here since the repository usually excludes them.</p>
+
+              <div className="flex flex-wrap items-center gap-2 mb-4">
+                <label className="cursor-pointer py-2.5 px-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-300 text-xs font-bold hover:bg-amber-500/20 transition-colors flex items-center justify-center gap-2">
+                  <Upload size={14} /> Upload .env File
+                  <input type="file" accept=".env,.txt,text/plain" onChange={handleEnvFileUpload} className="hidden" />
+                </label>
+                <button type="button" onClick={() => setEnvRawMode((value) => !value)} className="py-2.5 px-3 rounded-xl border border-zinc-800 text-xs font-bold text-zinc-300 hover:border-amber-500/40 hover:text-amber-400 transition-colors flex items-center justify-center gap-2">
+                  <FileKey size={14} /> {envRawMode ? 'Hide Raw .env' : 'Paste Raw .env'}
+                </button>
+              </div>
+
+              {envRawMode && (
+                <div className="mb-4 space-y-2">
+                  <textarea value={envRawText} onChange={(e) => setEnvRawText(e.target.value)} placeholder={'# Paste your .env contents here\nKEY=VALUE'} rows={6} className="w-full bg-obsidian border border-zinc-800 rounded-xl px-3 py-2 text-xs font-mono outline-none focus:border-amber-500 resize-y custom-scrollbar" />
+                  <div className="flex justify-end">
+                    <button type="button" onClick={handleParseRawEnv} disabled={!envRawText.trim()} className="py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-obsidian text-xs font-bold transition-colors disabled:opacity-60 flex items-center justify-center gap-2"><Plus size={14} /> Parse & Add</button>
+                  </div>
+                </div>
+              )}
 
               {envLoading ? (
                 <div className="flex items-center justify-center py-12 text-sm text-zinc-500"><Loader2 className="animate-spin mr-2" size={18} /> Loading variables...</div>
