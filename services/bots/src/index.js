@@ -528,7 +528,14 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
 
   let runtime = normalizeRuntime(bot.runtime);
   let botFiles = normalizeBotFiles(bot.bot_files);
-  if (Object.keys(botFiles).length === 0 && customCode.trim()) { const isPython = runtime === 'python' || /^(#|import\s+|from\s+\S+\s+import|def\s+|async\s+def\s+)/m.test(customCode.trim()); runtime = isPython ? 'python' : 'nodejs'; botFiles = isPython ? { 'bot.py': customCode } : { 'bot.js': customCode }; }
+  const candidateCode = botFiles['bot.js'] || customCode || '';
+  if (candidateCode.trim() && (runtime === 'python' || /^(#|import\s+|from\s+\S+\s+import|def\s+|async\s+def\s+)/m.test(candidateCode.trim()))) {
+    runtime = 'python';
+    botFiles = { 'bot.py': candidateCode };
+  } else if (Object.keys(botFiles).length === 0 && customCode.trim()) {
+    runtime = 'nodejs';
+    botFiles = { 'bot.js': customCode };
+  }
   const hasWorkspace = Object.keys(botFiles).length > 0;
   const entryFile = workspaceEntryFor(runtime);
   if (hasWorkspace && !Object.prototype.hasOwnProperty.call(botFiles, entryFile)) {
@@ -559,9 +566,27 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
     }
   }
 
+  const parseEnvFileContents = (contents) => {
+    const parsed = {};
+    for (const line of String(contents || '').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx === -1) continue;
+      const k = trimmed.slice(0, eqIdx).trim();
+      let v = trimmed.slice(eqIdx + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+      parsed[k] = v;
+    }
+    return parsed;
+  };
+
   const tokenAliases = bot.platform === 'telegram' ? { TELEGRAM_BOT_TOKEN: token } : { DISCORD_TOKEN: token };
   const env = {
     ...process.env,
+    ...parseEnvFileContents(envFileContents),
     ...customEnv,
     ...tokenAliases,
     BOT_ID: botId,
@@ -584,7 +609,14 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
 
   let child;
 
-  if (hasWorkspace) {
+  if (runtime === 'python') {
+    const workspaceDir = path.join(REPO_ROOT, botId);
+    child = spawn('python3', ['-u', entryFile], {
+      cwd: workspaceDir,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } else if (hasWorkspace) {
     child = spawn(process.execPath, [WORKSPACE_RUNNER_PATH], {
       cwd: path.dirname(WORKSPACE_RUNNER_PATH),
       env,
