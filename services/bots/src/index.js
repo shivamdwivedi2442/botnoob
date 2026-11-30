@@ -342,6 +342,21 @@ const syncBotWorkspace = (botId, files, runtime = 'nodejs') => {
     }
   }
 
+  if (runtime === 'nodejs') {
+    const hasPackageJson = entries.some(([relativePath]) => path.basename(relativePath) === 'package.json');
+    if (!hasPackageJson) {
+      const usesEsModules = entries.some(([relativePath, contents]) =>
+        relativePath.endsWith('.js') &&
+        (String(contents).includes('import ') || String(contents).includes('export '))
+      );
+      if (usesEsModules) {
+        const packagePath = path.join(root, 'package.json');
+        fs.writeFileSync(packagePath, JSON.stringify({ type: 'module' }, null, 2), 'utf8');
+        written.push('package.json');
+      }
+    }
+  }
+
   return { root, written };
 };
 
