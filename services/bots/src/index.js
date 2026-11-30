@@ -198,11 +198,13 @@ const removeStaleContainer = (botId) =>
 const repoDirFor = (botId) => path.join(REPO_ROOT, String(botId));
 const customCodePathFor = (botId) => path.join(CUSTOM_CODE_DIR, `${botId}.js`);
 
+const REQUIRED_NODE_PACKAGES = ['dotenv', 'node-telegram-bot-api', 'telegraf', 'discord.js', 'axios'];
+const missingNodePackages = (dir) =>
+  REQUIRED_NODE_PACKAGES.filter((pkg) => !fs.existsSync(path.join(dir, pkg)));
+
 const ensureNodeModules = async (botId) => {
   const repoDir = repoDirFor(botId);
   const targetDir = path.join(repoDir, 'node_modules');
-
-  if (fs.existsSync(targetDir)) return;
 
   const candidates = [
     path.join(process.cwd(), 'node_modules'),
@@ -225,9 +227,28 @@ const ensureNodeModules = async (botId) => {
   if (sourceDir) {
     try {
       fs.mkdirSync(repoDir, { recursive: true });
-      fs.symlinkSync(sourceDir, targetDir, 'dir');
-      appendLog(botId, `Linked dependencies from service modules`);
-      return;
+      if (!fs.existsSync(targetDir)) {
+        fs.symlinkSync(sourceDir, targetDir, 'dir');
+        appendLog(botId, 'Linked dependencies from service modules');
+        return;
+      }
+
+      const missing = missingNodePackages(targetDir);
+      if (missing.length === 0) return;
+
+      const linkable = missing.filter((pkg) => fs.existsSync(path.join(sourceDir, pkg)));
+      if (linkable.length > 0) {
+        fs.mkdirSync(targetDir, { recursive: true });
+        for (const pkg of linkable) {
+          const dest = path.join(targetDir, pkg);
+          if (!fs.existsSync(dest)) {
+            fs.symlinkSync(path.join(sourceDir, pkg), dest, 'dir');
+          }
+        }
+        appendLog(botId, `Linked ${linkable.length} missing dependency module(s) from service modules`);
+      }
+
+      if (missingNodePackages(targetDir).length === 0) return;
     } catch (err) {
       console.error(`Failed to link node_modules for bot ${botId}:`, err.message);
     }
@@ -359,16 +380,52 @@ const syncBotWorkspace = (botId, files, runtime = 'nodejs') => {
   }
 
   if (runtime === 'nodejs') {
-    const hasPackageJson = entries.some(([relativePath]) => path.basename(relativePath) === 'package.json');
-    if (!hasPackageJson) {
-      const usesEsModules = entries.some(([relativePath, contents]) =>
-        relativePath.endsWith('.js') &&
-        (String(contents).includes('import ') || String(contents).includes('export '))
+    const usesEsModules = entries.some(([relativePath, contents]) => {
+      if (!relativePath.endsWith('.js')) return false;
+      const text = String(contents);
+      return (
+        /(^|[\r\n;])\s*import\s+/.test(text) ||
+        /(^|[\r\n;])\s*export\s+/.test(text)
       );
+    });
+    const packagePath = path.join(root, 'package.json');
+    const packageEntry = entries.find(([relativePath]) => path.basename(relativePath) === 'package.json');
+
+    if (packageEntry) {
+      try {
+        const pkg = JSON.parse(packageEntry[1]);
+        if (pkg && typeof pkg === 'object' && !Array.isArray(pkg)) {
+          const desiredType = usesEsModules ? 'module' : 'commonjs';
+          if (pkg.type !== desiredType) {
+            pkg.type = desiredType;
+            fs.writeFileSync(packagePath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+          }
+        }
+      } catch (err) {
+        // Leave user-provided package.json untouched if it is not valid JSON.
+      }
+    } else {
+      let pkg = {};
+      if (fs.existsSync(packagePath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(packagePath, 'utf8'));
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) pkg = parsed;
+        } catch (err) {
+          // Regenerate a clean package.json below.
+        }
+      }
+
       if (usesEsModules) {
-        const packagePath = path.join(root, 'package.json');
-        fs.writeFileSync(packagePath, JSON.stringify({ type: 'module' }, null, 2), 'utf8');
-        written.push('package.json');
+        pkg.type = 'module';
+      } else {
+        delete pkg.type;
+      }
+
+      if (Object.keys(pkg).length > 0) {
+        fs.writeFileSync(packagePath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+        if (!written.includes('package.json')) written.push('package.json');
+      } else if (fs.existsSync(packagePath)) {
+        fs.rmSync(packagePath, { force: true });
       }
     }
   }
@@ -573,7 +630,10 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
   let runtime = normalizeRuntime(bot.runtime);
   let botFiles = normalizeBotFiles(bot.bot_files);
   const candidateCode = botFiles['bot.js'] || customCode || '';
-  if (candidateCode.trim() && (runtime === 'python' || /^(#|import\s+|from\s+\S+\s+import|def\s+|async\s+def\s+)/m.test(candidateCode.trim()))) {
+  const looksLikePython = (code) =>
+    /^\s*(async\s+def\s+|def\s+)/m.test(code) ||
+    /^\s*from\s+\S+\s+import\s+/m.test(code);
+  if (candidateCode.trim() && (runtime === 'python' || looksLikePython(candidateCode.trim()))) {
     runtime = 'python';
     botFiles = { 'bot.py': candidateCode };
   } else if (Object.keys(botFiles).length === 0 && customCode.trim()) {

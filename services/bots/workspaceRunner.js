@@ -69,16 +69,37 @@ const run = (command, args, cwd) =>
     });
   });
 
+const nodeDependenciesAvailable = (pkg) => {
+  const deps = Object.keys({
+    ...(pkg.dependencies || {}),
+    ...(pkg.optionalDependencies || {})
+  });
+  if (deps.length === 0) return true;
+  const modulesDir = path.join(WORKSPACE_DIR, 'node_modules');
+  return deps.every((dep) => fs.existsSync(path.join(modulesDir, ...dep.split('/'))));
+};
+
 const installDependencies = async () => {
   const packagePath = path.join(WORKSPACE_DIR, 'package.json');
   const requirementsPath = path.join(WORKSPACE_DIR, 'requirements.txt');
 
   if (fs.existsSync(packagePath)) {
+    let pkg = {};
     try {
-      log('package.json found; installing Node.js dependencies.');
-      await run('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], WORKSPACE_DIR);
+      pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8')) || {};
     } catch (err) {
-      log(`npm install failed: ${err.message}. Continuing...`);
+      log(`Could not parse package.json: ${err.message}`);
+    }
+
+    if (nodeDependenciesAvailable(pkg)) {
+      log('Node.js dependencies already available; skipping npm install.');
+    } else {
+      try {
+        log('Installing missing Node.js dependencies.');
+        await run('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], WORKSPACE_DIR);
+      } catch (err) {
+        log(`npm install failed: ${err.message}. Continuing...`);
+      }
     }
   }
 

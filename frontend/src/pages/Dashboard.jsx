@@ -783,7 +783,7 @@ if __name__ == '__main__':
       const customCode = codeFiles[entryFile] || '';
       await api.put(`/bots/${codeBot.id}`, {
         custom_code: customCode,
-        bot_files: { [entryFile]: customCode },
+        bot_files: { ...codeFiles, [entryFile]: customCode },
         runtime: codeRuntime
       });
       await loadBots();
