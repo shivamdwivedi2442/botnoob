@@ -128,10 +128,12 @@ const clearTrackedPid = (botId, pid) => {
 };
 
 const findRunnerPids = (botId) => {
+  const id = String(botId);
   const pids = new Set();
-  const tracked = readTrackedPid(botId);
+  const tracked = readTrackedPid(id);
   if (tracked) pids.add(tracked);
 
+  const repoDir = path.join(REPO_ROOT, id);
   let entries = [];
   try {
     entries = fs.readdirSync('/proc');
@@ -144,11 +146,23 @@ const findRunnerPids = (botId) => {
     const pid = Number(entry);
     if (pid === process.pid) continue;
     try {
-      const cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, 'utf8');
-      if (!cmdline.includes('runner.js') && !cmdline.includes('repoRunner.js')) continue;
       const environ = fs.readFileSync(`/proc/${entry}/environ`, 'utf8').split('\0');
-      if (!environ.includes(`BOT_ID=${botId}`)) continue;
-      pids.add(pid);
+      if (!environ.includes(`BOT_ID=${id}`)) continue;
+
+      const cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, 'utf8').replace(/\0/g, ' ');
+      let belongsToBot =
+        cmdline.toLowerCase().includes('runner.js') || cmdline.includes(repoDir);
+
+      if (!belongsToBot) {
+        try {
+          const cwd = fs.readlinkSync(`/proc/${entry}/cwd`);
+          belongsToBot = cwd === repoDir || cwd.startsWith(`${repoDir}${path.sep}`);
+        } catch (err) {
+          belongsToBot = false;
+        }
+      }
+
+      if (belongsToBot) pids.add(pid);
     } catch (err) {
       // Process vanished or is not readable.
     }
