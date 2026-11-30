@@ -14,6 +14,7 @@ import { openRazorpayCheckout } from '../lib/razorpay';
 const emptyBot = {
   name: '',
   platform: 'telegram',
+  runtime: 'nodejs',
   bot_token: '',
   github_repo_url: '',
   template: '',
@@ -168,11 +169,12 @@ const Dashboard = () => {
     } catch (err) {}
   };
 
-  const openDeploy = useCallback(({ github = false, code = '', platform = 'telegram' } = {}) => {
+  const openDeploy = useCallback(({ github = false, code = '', platform = 'telegram', runtime = 'nodejs' } = {}) => {
     setNewBot({
       ...emptyBot,
       code,
-      platform
+      platform,
+      runtime
     });
     setIsCreateOpen(true);
     if (github) {
@@ -191,6 +193,7 @@ const Dashboard = () => {
         ...emptyBot,
         name: generatedBot.name || '',
         platform: generatedBot.platform || 'telegram',
+        runtime: generatedBot.runtime || 'nodejs',
         code: generatedBot.code || '',
         env_vars: (generatedBot.env_vars || []).reduce((acc, v) => ({ ...acc, [v]: '' }), {})
       });
@@ -200,6 +203,7 @@ const Dashboard = () => {
       setNewBot({
         ...emptyBot,
         platform: location.state.platform || 'telegram',
+        runtime: location.state.runtime || 'nodejs',
         code: location.state.templateCode || ''
       });
       setIsCreateOpen(true);
@@ -307,6 +311,7 @@ const Dashboard = () => {
       const payload = {
         name: newBot.name,
         platform: newBot.platform,
+        runtime: newBot.runtime || 'nodejs',
         bot_token: newBot.bot_token,
         github_repo_url: githubRepoUrl,
         env_vars: newBot.env_vars
@@ -608,44 +613,51 @@ bot.launch().then(() => console.log('Bot is live!'));`,
       'package.json': '{\n  "dependencies": {\n    "telegraf": "^4.16.3"\n  }\n}'
     },
     python: {
-      'bot.py': `# Modular Python Bot (bot.py)
+      'bot.py': `# Single-file Python Bot (bot.py)
 import os
-import telebot
-from telebot import types
-from handlers import admin, redeem, buy, profile, wallet, support
+import requests
 
-bot = telebot.TeleBot(os.getenv('BOT_TOKEN'))
+BOT_TOKEN = os.getenv('BOT_TOKEN')
+API_URL = f'https://api.telegram.org/bot{BOT_TOKEN}'
 
-@bot.message_handler(commands=['start'])
-def start(message):
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(
-        types.InlineKeyboardButton("👤 Profile", callback_data="profile"),
-        types.InlineKeyboardButton("💰 Wallet", callback_data="wallet"),
-        types.InlineKeyboardButton("🛒 Buy", callback_data="buy"),
-        types.InlineKeyboardButton("🎁 Redeem", callback_data="redeem"),
-        types.InlineKeyboardButton("🛠 Support", callback_data="support"),
-        types.InlineKeyboardButton("👑 Admin", callback_data="admin")
-    )
-    bot.reply_to(message, "Welcome! Select an option:", reply_markup=markup)
 
-@bot.callback_query_handler(func=lambda call: True)
-def callback_query(call):
-    if call.data == "admin": admin.handle(bot, call)
-    elif call.data == "redeem": redeem.handle(bot, call)
-    elif call.data == "buy": buy.handle(bot, call)
-    elif call.data == "profile": profile.handle(bot, call)
-    elif call.data == "wallet": wallet.handle(bot, call)
-    elif call.data == "support": support.handle(bot, call)
+def send_message(chat_id, text):
+    requests.post(f'{API_URL}/sendMessage', json={'chat_id': chat_id, 'text': text})
 
-bot.infinity_polling()`,
-      'handlers/admin.py': "def handle(bot, call): bot.answer_callback_query(call.id, 'Admin panel (Restricted)'); bot.send_message(call.message.chat.id, 'Admin actions available here.')",
-      'handlers/redeem.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'Enter your redeem code:')",
-      'handlers/buy.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'Available products listed here.')",
-      'handlers/profile.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'User profile details...')",
-      'handlers/wallet.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'Your wallet balance: $0.00')",
-      'handlers/support.py': "def handle(bot, call): bot.answer_callback_query(call.id); bot.send_message(call.message.chat.id, 'Contact support at @BotnoobSupport')",
-      'requirements.txt': 'pyTelegramBotAPI==4.25.0'
+
+def get_updates(offset=None):
+    try:
+        response = requests.get(
+            f'{API_URL}/getUpdates',
+            params={'offset': offset, 'timeout': 30},
+            timeout=40
+        )
+        return response.json().get('result', [])
+    except requests.RequestException as exc:
+        print(f'Polling error: {exc}')
+        return []
+
+
+def main():
+    print('Bot is running...')
+    offset = None
+    while True:
+        for update in get_updates(offset):
+            offset = update['update_id'] + 1
+            message = update.get('message') or {}
+            text = (message.get('text') or '').strip()
+            chat_id = message.get('chat', {}).get('id')
+            if not chat_id:
+                continue
+            if text.startswith('/start'):
+                send_message(chat_id, 'Welcome! Your bot is live.')
+            elif text:
+                send_message(chat_id, f'You said: {text}')
+
+
+if __name__ == '__main__':
+    main()`,
+      'requirements.txt': 'requests==2.32.3'
     }
   };
 
@@ -658,7 +670,7 @@ bot.infinity_polling()`,
       const res = await api.get(`/bots/${bot.id}/config`);
       const rawFiles = res.data?.files || res.data?.bot_files || {};
       const files = (rawFiles && typeof rawFiles === 'object') ? { ...rawFiles } : {};
-      const runtime = res.data?.runtime || bot.runtime || 'nodejs';
+      const runtime = bot.runtime || 'nodejs';
       const entry = runtime === 'python' ? 'bot.py' : 'bot.js';
       
       if (!files[entry] && (res.data?.code || bot.custom_code)) {
@@ -1113,9 +1125,15 @@ bot.infinity_polling()`,
                   <label className="block text-[10px] font-bold text-zinc-500 uppercase tracking-widest mb-2">Bot Name</label>
                   <input required value={newBot.name} onChange={(e) => setNewBot({ ...newBot, name: e.target.value })} placeholder="My Bot" className="w-full px-4 py-3 bg-obsidian border border-zinc-800 rounded-xl focus:border-cyan-500 outline-none text-sm" />
                 </div>
-                <div>
-                  <label className="block text-[10px] font-bold text-zinc-500 uppercase tracking-widest mb-2">Platform</label>
-                  <select value={newBot.platform} onChange={(e) => setNewBot({ ...newBot, platform: e.target.value })} className="w-full px-4 py-3 bg-obsidian border border-zinc-800 rounded-xl focus:border-cyan-500 outline-none text-sm"><option value="telegram">Telegram</option><option value="discord">Discord</option></select>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[10px] font-bold text-zinc-500 uppercase tracking-widest mb-2">Platform</label>
+                    <select value={newBot.platform} onChange={(e) => setNewBot({ ...newBot, platform: e.target.value })} className="w-full px-4 py-3 bg-obsidian border border-zinc-800 rounded-xl focus:border-cyan-500 outline-none text-sm"><option value="telegram">Telegram</option><option value="discord">Discord</option></select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-zinc-500 uppercase tracking-widest mb-2">Language / Runtime</label>
+                    <select value={newBot.runtime} onChange={(e) => setNewBot({ ...newBot, runtime: e.target.value })} className="w-full px-4 py-3 bg-obsidian border border-zinc-800 rounded-xl focus:border-cyan-500 outline-none text-sm"><option value="nodejs">Node.js</option><option value="python">Python</option></select>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-[10px] font-bold text-zinc-500 uppercase tracking-widest mb-2">Bot Token</label>
@@ -1128,12 +1146,12 @@ bot.infinity_polling()`,
                 </div>
                 {!newBot.github_repo_url.trim() && newBot.code && (
                   <div className="rounded-xl border border-cyan-500/20 bg-cyan-500/5 px-4 py-3 text-[11px] text-cyan-300 flex items-start gap-2">
-                    <Code2 size={14} className="mt-0.5 shrink-0" /> Starter code will be deployed as bot.js
+                    <Code2 size={14} className="mt-0.5 shrink-0" /> Starter code will be deployed as {newBot.runtime === 'python' ? 'bot.py' : 'bot.js'}
                   </div>
                 )}
                 {newBot.github_repo_url.trim() && (
                   <div className="rounded-xl border border-cyan-500/20 bg-cyan-500/5 px-4 py-3 text-[11px] text-cyan-300 flex items-start gap-2">
-                    <Github size={14} className="mt-0.5 shrink-0" /> GitHub mode: your repository code is deployed and your bot.js is ignored.
+                    <Github size={14} className="mt-0.5 shrink-0" /> GitHub mode: your repository code is deployed and your {newBot.runtime === 'python' ? 'bot.py' : 'bot.js'} is ignored.
                   </div>
                 )}
               </div>
@@ -1157,21 +1175,9 @@ bot.infinity_polling()`,
                   <h2 className="text-lg sm:text-xl font-bold mt-1 truncate">{codeBot.name} · {activeFile}</h2>
                 </div>
                 <div className="flex items-center gap-2">
-                  <button 
-                    type="button"
-                    onClick={() => {
-                      const newRuntime = codeRuntime === 'python' ? 'nodejs' : 'python';
-                      setCodeRuntime(newRuntime);
-                      const newEntry = newRuntime === 'python' ? 'bot.py' : 'bot.js';
-                      if (!codeFiles[newEntry]) {
-                        setCodeFiles({ ...codeFiles, [newEntry]: starterTemplates[newRuntime][newEntry] || '' });
-                      }
-                      setActiveFile(newEntry);
-                    }}
-                    className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-bold text-cyan-400 hover:border-cyan-500/40 transition-colors"
-                  >
+                  <span className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-bold text-cyan-400">
                     Runtime: {codeRuntime === 'python' ? 'Python' : 'Node.js'}
-                  </button>
+                  </span>
                   <button onClick={() => setCodeBot(null)} className="text-zinc-500 hover:text-white"><X size={18} /></button>
                 </div>
               </div>
@@ -1190,6 +1196,7 @@ bot.infinity_polling()`,
               )}
               <div className="flex flex-col sm:flex-row gap-3 mt-4">
                 <button onClick={() => setCodeBot(null)} className="sm:w-32 py-3 rounded-xl border border-zinc-800 text-sm font-bold text-zinc-300 hover:border-zinc-700 transition-colors">Close</button>
+                <button type="button" onClick={() => setCodeFiles({ ...codeFiles, [activeFile]: '' })} disabled={codeLoading} className="sm:w-28 py-3 rounded-xl border border-red-500/30 bg-red-500/10 text-sm font-bold text-red-400 hover:bg-red-500/20 transition-colors disabled:opacity-60">Clear</button>
                 <button onClick={saveCode} disabled={codeSaving || codeLoading} className="flex-1 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-obsidian text-sm font-bold transition-colors flex items-center justify-center gap-2 disabled:opacity-60">{codeSaving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />} Save Code</button>
               </div>
             </motion.div>

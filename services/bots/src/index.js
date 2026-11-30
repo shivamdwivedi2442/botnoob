@@ -312,7 +312,7 @@ const stageCustomCode = (botId, code) => {
   return fullPath;
 };
 
-const syncBotWorkspace = (botId, files) => {
+const syncBotWorkspace = (botId, files, runtime = 'nodejs') => {
   const root = repoDirFor(botId);
   const entries = Object.entries(normalizeBotFiles(files));
   const written = [];
@@ -327,6 +327,19 @@ const syncBotWorkspace = (botId, files) => {
     fs.mkdirSync(path.dirname(fullPath), { recursive: true });
     fs.writeFileSync(fullPath, contents, 'utf8');
     written.push(relativePath);
+
+    if (runtime === 'python') {
+      let currDir = path.dirname(fullPath);
+      while (currDir.startsWith(root) && currDir !== root) {
+        const initPath = path.join(currDir, '__init__.py');
+        if (!fs.existsSync(initPath)) {
+          fs.writeFileSync(initPath, '', 'utf8');
+          const relInit = path.relative(root, initPath);
+          if (!written.includes(relInit)) written.push(relInit);
+        }
+        currDir = path.dirname(currDir);
+      }
+    }
   }
 
   return { root, written };
@@ -544,12 +557,13 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
 
   const customCodeFile =
     !hasWorkspace && customCode.trim() ? stageCustomCode(botId, customCode) : '';
+  const workspaceDir = path.join(REPO_ROOT, botId);
   const envFileContents = buildBotEnvFile(customEnv, token, bot.platform);
 
   if (hasWorkspace) {
-    const { root: workspaceDir, written } = syncBotWorkspace(botId, botFiles);
+    const { root: wsDir, written } = syncBotWorkspace(botId, botFiles, runtime);
     appendLog(botId, `Synced ${written.length} workspace file(s) for ${runtime} runtime.`);
-    if (!fs.existsSync(path.join(workspaceDir, 'package.json'))) {
+    if (!fs.existsSync(path.join(wsDir, 'package.json'))) {
       await ensureNodeModules(botId);
     }
     try {
@@ -586,6 +600,7 @@ const startBotProcess = async (bot, { template = 'starter' } = {}) => {
   const tokenAliases = bot.platform === 'telegram' ? { TELEGRAM_BOT_TOKEN: token } : { DISCORD_TOKEN: token };
   const env = {
     ...process.env,
+    ...(runtime === 'python' ? { PYTHONPATH: workspaceDir } : {}),
     ...parseEnvFileContents(envFileContents),
     ...customEnv,
     ...tokenAliases,
