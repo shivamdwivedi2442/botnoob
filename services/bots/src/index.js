@@ -935,6 +935,7 @@ const shareSchema = z.object({
 });
 
 const configSchema = z.object({
+  bot_token: z.string().trim().min(10).optional(),
   env_vars: envRecordSchema.optional(),
   runtime: runtimeSchema.optional(),
   code: z.string().max(400000).optional(),
@@ -1255,6 +1256,7 @@ const saveBotConfig = async (req, res) => {
     const data = configSchema.parse(req.body);
     const assignments = [];
     const values = [];
+    let tokenUpdated = false;
 
     let runtime = normalizeRuntime(bot.runtime);
     if (data.runtime !== undefined) {
@@ -1281,6 +1283,17 @@ const saveBotConfig = async (req, res) => {
       assignments.push(`custom_code = $${codeIndex}`, `bot_files = $${filesIndex}::jsonb`);
     }
 
+    if (data.bot_token !== undefined) {
+      try {
+        await validateBotToken(bot.platform, data.bot_token);
+      } catch (err) {
+        return res.status(400).json({ error: err.message || 'Invalid bot token' });
+      }
+      values.push(encrypt(data.bot_token));
+      assignments.push(`encrypted_bot_token = $${values.length}`);
+      tokenUpdated = true;
+    }
+
     if (data.env_vars !== undefined) {
       const envVars = {};
       for (const [key, value] of Object.entries(data.env_vars)) {
@@ -1301,7 +1314,18 @@ const saveBotConfig = async (req, res) => {
       values
     );
 
-    res.json({ message: 'Bot configuration saved' });
+    if (tokenUpdated && isRunning(bot.id)) {
+      try {
+        await stopBotProcess(bot.id);
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const fresh = await pool.query('SELECT * FROM bots WHERE id = $1', [bot.id]);
+        if (fresh.rows[0]) await startBotProcess(fresh.rows[0]);
+      } catch (err) {
+        console.error('Failed to restart bot after token update:', err.message);
+      }
+    }
+
+    res.json({ message: tokenUpdated ? 'Bot token updated' : 'Bot configuration saved' });
   } catch (err) {
     if (err instanceof z.ZodError) {
       return res.status(400).json({ error: err.errors?.[0]?.message || 'Invalid bot configuration' });

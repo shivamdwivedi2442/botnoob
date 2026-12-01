@@ -137,6 +137,11 @@ const Dashboard = () => {
   const [envRawMode, setEnvRawMode] = useState(false);
   const [envRawText, setEnvRawText] = useState('');
 
+  const [tokenBot, setTokenBot] = useState(null);
+  const [tokenInput, setTokenInput] = useState('');
+  const [tokenReveal, setTokenReveal] = useState(false);
+  const [tokenSaving, setTokenSaving] = useState(false);
+
   const [logsBot, setLogsBot] = useState(null);
   const [logs, setLogs] = useState([]);
   const [logsLoading, setLogsLoading] = useState(false);
@@ -902,6 +907,34 @@ if __name__ == '__main__':
     }
   };
 
+  const openTokenEditor = (bot) => {
+    setTokenBot(bot);
+    setTokenInput('');
+    setTokenReveal(false);
+  };
+
+  const saveBotToken = async (e) => {
+    e.preventDefault();
+    if (!tokenBot) return;
+    const token = tokenInput.trim();
+    if (token.length < 10) {
+      showToast('Enter a valid bot token.', 'error');
+      return;
+    }
+    setTokenSaving(true);
+    try {
+      await api.put(`/bots/${tokenBot.id}`, { bot_token: token });
+      await loadBots();
+      setTokenBot(null);
+      setTokenInput('');
+      showToast('Bot token updated.', 'success');
+    } catch (err) {
+      showToast(errorMessage(err, 'Failed to update bot token.'));
+    } finally {
+      setTokenSaving(false);
+    }
+  };
+
   const openLogs = (bot) => {
     setLogs([]);
     setLogsBot(bot);
@@ -1081,6 +1114,9 @@ if __name__ == '__main__':
                 )}
                 <button onClick={() => openEnvVault(bot)} className="flex-1 min-w-[84px] py-2 rounded-lg border border-zinc-800 bg-zinc-900/60 text-[11px] font-bold text-zinc-300 hover:border-amber-500/40 hover:text-amber-400 transition-all flex items-center justify-center gap-1.5">
                   <FileKey size={13} /> .env
+                </button>
+                <button onClick={() => openTokenEditor(bot)} className="flex-1 min-w-[84px] py-2 rounded-lg border border-zinc-800 bg-zinc-900/60 text-[11px] font-bold text-zinc-300 hover:border-emerald-500/40 hover:text-emerald-400 transition-all flex items-center justify-center gap-1.5">
+                  <KeyRound size={13} /> Token
                 </button>
                 <button onClick={() => openLogs(bot)} className="flex-1 min-w-[84px] py-2 rounded-lg border border-zinc-800 bg-zinc-900/60 text-[11px] font-bold text-zinc-300 hover:border-indigo-500/40 hover:text-indigo-400 transition-all flex items-center justify-center gap-1.5">
                   <Terminal size={13} /> Logs
@@ -1371,6 +1407,50 @@ if __name__ == '__main__':
                 <button onClick={saveEnvVars} disabled={envSaving || envLoading} className="flex-1 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-obsidian text-xs font-bold transition-colors flex items-center justify-center gap-2 disabled:opacity-60">{envSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />} Save .env</button>
               </div>
             </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Bot token modal */}
+      <AnimatePresence>
+        {tokenBot && (
+          <div className={`${modalShell} z-[110]`}>
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setTokenBot(null)} className="absolute inset-0 bg-obsidian/85 backdrop-blur-sm"></motion.div>
+            <motion.form onSubmit={saveBotToken} initial={{ opacity: 0, scale: 0.96 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.96 }} className={`${modalCard} max-w-lg p-6 sm:p-8`}>
+              <div className="flex items-start justify-between gap-4 mb-5">
+                <div className="min-w-0">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-emerald-400 flex items-center gap-1.5"><KeyRound size={12} /> Encrypted token vault</p>
+                  <h2 className="text-lg sm:text-xl font-bold mt-1 truncate">{tokenBot.name} · Bot Token</h2>
+                </div>
+                <button type="button" onClick={() => setTokenBot(null)} className="text-zinc-500 hover:text-white"><X size={18} /></button>
+              </div>
+
+              <p className="text-[11px] text-zinc-500 mb-5">
+                {tokenBot.platform === 'telegram' ? 'Get the new token from @BotFather and paste it here. ' : 'Paste a new Discord bot token here. '}
+                The current token is replaced and encrypted. If the bot is running it will restart automatically.
+              </p>
+
+              <label className="block text-[10px] font-bold text-zinc-500 uppercase tracking-widest mb-2">New Bot Token</label>
+              <div className="relative">
+                <input
+                  autoFocus
+                  type={tokenReveal ? 'text' : 'password'}
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="Paste the new bot token"
+                  className="w-full bg-obsidian border border-zinc-800 rounded-xl pl-3 pr-10 py-3 text-xs font-mono outline-none focus:border-emerald-500"
+                />
+                <button type="button" onClick={() => setTokenReveal((value) => !value)} className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300">{tokenReveal ? <EyeOff size={14} /> : <Eye size={14} />}</button>
+              </div>
+              <p className="text-[10px] text-zinc-500 mt-2">
+                Current token: <span className="font-bold text-zinc-400">{tokenBot.token_stored ? 'Saved (encrypted)' : 'Not set'}</span>
+              </p>
+
+              <div className="flex flex-col sm:flex-row gap-3 mt-6">
+                <button type="button" onClick={() => setTokenBot(null)} className="sm:w-28 py-3 rounded-xl border border-zinc-800 text-xs font-bold text-zinc-300 hover:border-zinc-700 transition-colors">Close</button>
+                <button type="submit" disabled={tokenSaving || tokenInput.trim().length < 10} className="flex-1 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-obsidian text-xs font-bold transition-colors flex items-center justify-center gap-2 disabled:opacity-60">{tokenSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />} Save Token</button>
+              </div>
+            </motion.form>
           </div>
         )}
       </AnimatePresence>
