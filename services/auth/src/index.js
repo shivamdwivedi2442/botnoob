@@ -278,7 +278,13 @@ app.post('/signup', async (req, res) => {
       ip: clientIp(req),
       userAgent: clientUserAgent(req)
     });
-    res.json({ message: 'Signup successful. Code sent to email.' });
+    const { accessToken, refreshToken } = generateTokens(user);
+    await pool.query(
+      'INSERT INTO refresh_tokens (user_id, token, expires_at) VALUES ($1, $2, $3)',
+      [user.id, refreshToken, new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)]
+    );
+    setAuthCookies(res, accessToken, refreshToken);
+    res.json({ message: 'Signup successful. Code sent to email.', token: accessToken, user: publicUser(user) });
   } catch (err) {
     if (err.code === '23505') {
       res.status(400).json({ message: 'User already exists' });
@@ -359,7 +365,7 @@ app.post('/login', authLimiter, async (req, res) => {
       ip: clientIp(req),
       userAgent: clientUserAgent(req)
     });
-    res.json({ message: 'Success', user: publicUser(user) });
+    res.json({ message: 'Success', token: accessToken, user: publicUser(user) });
   } catch (err) {
     res.status(500).json({ message: 'Login failed' });
   }
